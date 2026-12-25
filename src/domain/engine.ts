@@ -1,3 +1,4 @@
+import { createWorkTimeCounter, findCalendarError } from './calendar.js';
 import { computeSnapshotId } from './canonical.js';
 import { findRepresentedApprovers, tallyVote, type Tally } from './quorum.js';
 import { findDataError, findRuleError, stageApplies } from './rules.js';
@@ -125,6 +126,18 @@ function resolveVoting(
       (stage.allowSelfApproval ? 'INCLUDED' : 'EXCLUDED'),
     onEscalation: stage.voting?.onEscalation ?? defaults?.onEscalation ?? 'DROP_VOTES'
   };
+}
+
+/** Checked on every SLA check too, because a definition can change while requests are running. */
+function findClockError(definition: WorkflowDefinition): string | null {
+  const calendarError = findCalendarError(definition.calendar);
+  if (calendarError !== null) return calendarError;
+  const stage = definition.calendar
+    ? undefined
+    : definition.stages.find((s) => s.slaClock === 'WORKING');
+  return stage
+    ? `Stage '${stage.stageId}' counts working hours, but the definition has no calendar.`
+    : null;
 }
 
 function resolveChanges(
@@ -437,7 +450,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return null;
     }
 
-    const ruleError = findRuleError(definition);
+    const ruleError = findClockError(definition) ?? findRuleError(definition);
     if (ruleError !== null) {
       recordRejection(event, 'INVALID_WORKFLOW_DEFINITION', ruleError);
       return null;
@@ -579,6 +592,8 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     return false;
   };
 
+  let countWorkTime: ReturnType<typeof createWorkTimeCounter> | undefined;
+
   const applySlaTick = (event: { type: 'TICK_SLA'; asOfTimestamp: string }): void => {
     const fromStatus = state.status;
     const fromStageId = state.currentStageId;
@@ -605,6 +620,12 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         toStageId: state.currentStageId,
         details: 'Workflow is not in PENDING state; SLA check skipped.'
       });
+      return;
+    }
+
+    const clockError = findClockError(definition);
+    if (clockError !== null) {
+      recordRejection(event, 'INVALID_WORKFLOW_DEFINITION', clockError);
       return;
     }
 
@@ -646,7 +667,15 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return;
     }
 
-    const elapsedHours = (asOfMs - enteredMs) / MS_PER_HOUR;
+    const { calendar } = definition;
+    const countsWorkingHours = calendar !== undefined && currentStage.slaClock !== 'ELAPSED';
+    if (countsWorkingHours) countWorkTime ??= createWorkTimeCounter(calendar);
+    const elapsedMs =
+      countsWorkingHours && countWorkTime
+        ? countWorkTime(enteredMs, asOfMs)
+        : asOfMs - enteredMs;
+    const elapsedHours = elapsedMs / MS_PER_HOUR;
+    const clockNote = countsWorkingHours ? ' of working time' : '';
     if (elapsedHours < currentStage.slaHours) {
       auditTrail.push({
         sequence: ++sequence,
@@ -658,7 +687,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         toStatus: state.status,
         fromStageId,
         toStageId: state.currentStageId,
-        details: `SLA not breached (${elapsedHours.toFixed(2)}h < ${currentStage.slaHours}h).`
+        details: `SLA not breached (${elapsedHours.toFixed(2)}h${clockNote} < ${currentStage.slaHours}h).`
       });
       return;
     }
@@ -705,7 +734,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       eventType: 'TICK_SLA',
       actorId: null,
       timestamp: event.asOfTimestamp,
-      reason: `SLA breached after ${elapsedHours.toFixed(2)}h (limit: ${currentStage.slaHours}h)`,
+      reason: `SLA breached after ${elapsedHours.toFixed(2)}h${clockNote} (limit: ${currentStage.slaHours}h)`,
       escalated: true
     });
 
@@ -738,7 +767,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       toStatus: state.status,
       fromStageId,
       toStageId: state.currentStageId,
-      details: `Escalated from '${currentStage.stageId}' to '${escalationStage.stageId}' after ${elapsedHours.toFixed(2)}h.`
+      details: `Escalated from '${currentStage.stageId}' to '${escalationStage.stageId}' after ${elapsedHours.toFixed(2)}h${clockNote}.`
     });
   };
 

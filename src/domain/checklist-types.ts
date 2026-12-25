@@ -10,6 +10,7 @@ import type {
   RequestData,
   ResubmitEvent,
   RoleAssignments,
+  WorkCalendar,
   WorkflowDefinition,
   WorkflowState
 } from './types.js';
@@ -55,8 +56,13 @@ export interface ChecklistTaskDefinition {
   /** Defaults to true. The checklist completes once every required task is done or skipped. */
   required?: boolean;
   dependsOn?: readonly string[];
-  /** Calendar days from the start date; negative means before it. */
+  /** Days from the start date; negative means before it. */
   dueOffsetDays?: number;
+  /**
+   * Which days `dueOffsetDays` counts. Defaults to WORKING if the checklist has a calendar,
+   * otherwise CALENDAR.
+   */
+  dueDayType?: 'WORKING' | 'CALENDAR';
   requiredDocuments?: readonly DocumentRequirement[];
   /** When set, completing the task submits this workflow, and approval finishes the task. */
   approval?: WorkflowDefinition;
@@ -66,6 +72,8 @@ export interface ChecklistDefinition {
   checklistId: string;
   name: string;
   tasks: readonly ChecklistTaskDefinition[];
+  /** When people work. Task approvals use it too, unless they have their own. */
+  calendar?: WorkCalendar;
   /** Roles that may skip any task, unblock tasks, move the start date and cancel. */
   managerRoles?: readonly string[];
 }
@@ -135,7 +143,10 @@ export interface CancelChecklistEvent {
 
 export interface TickChecklistEvent {
   type: 'TICK';
-  /** Due dates are compared with the calendar date written here, in its own UTC offset. */
+  /**
+   * Due dates are compared with the date this is in the checklist's calendar or, without one,
+   * the date written here in its own UTC offset.
+   */
   asOfTimestamp: string;
 }
 
