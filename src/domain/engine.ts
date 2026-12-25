@@ -168,7 +168,7 @@ function resolveReminders(
 }
 
 /** The stage's own approvers whose votes can count, which may leave out the submitter. */
-function resolveEligibleApprovers(
+export function resolveEligibleApprovers(
   definition: WorkflowDefinition,
   stage: StageDefinition,
   roleAssignments: RoleAssignments,

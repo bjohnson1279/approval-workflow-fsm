@@ -12,8 +12,7 @@ import {
   WorkflowStatusSchema
 } from '../schemas/index.js';
 import { LEAVE_TYPES } from './leave-policy.js';
-import { isOwnRequest, type LeaveService } from './leave-service.js';
-import type { StoredRequest } from './store.js';
+import type { LeaveService, LeaveView } from './leave-service.js';
 
 export interface ServiceAppOptions {
   service: LeaveService;
@@ -56,6 +55,7 @@ const LeaveRequestSchema = z.object({
   id: z.string(),
   status: WorkflowStatusSchema,
   submitterId: z.string(),
+  submitterName: z.string(),
   createdAt: z.string(),
   leave: RequestDataSchema,
   currentStageId: z.string().nullable(),
@@ -63,19 +63,22 @@ const LeaveRequestSchema = z.object({
   history: z.array(TransitionEntrySchema)
 });
 
-function toResponse({ id, submitterId, createdAt, definition, state }: StoredRequest) {
-  const stage = definition.stages.find((s) => s.stageId === state.currentStageId);
+// The history can be long, and carries comments that a list has no room for.
+const LeaveRequestListSchema = z.object({
+  items: z.array(LeaveRequestSchema.omit({ history: true }))
+});
+
+function toResponse(view: LeaveView) {
+  const { id, submitterId, submitterName, createdAt, waitingOn, state } = view;
   return {
     id,
     status: state.status,
     submitterId,
+    submitterName,
     createdAt,
     leave: state.requestData ?? {},
     currentStageId: state.currentStageId,
-    waitingOn:
-      state.status === 'CHANGES_REQUESTED'
-        ? [submitterId]
-        : state.assignedApproverIds.filter((person) => !isOwnRequest(stage, submitterId, person)),
+    waitingOn,
     history: state.history
   };
 }
@@ -117,6 +120,20 @@ export function buildServiceApp({
       );
       return reply.code(created ? 201 : 200).send(toResponse(saved));
     }
+  );
+
+  app.get(
+    '/v1/leave-requests',
+    {
+      schema: {
+        // Required, so that leaving it out can't look like a list of everything.
+        querystring: z.object({ waitingFor: z.literal('me') }).strict(),
+        response: { 200: LeaveRequestListSchema }
+      }
+    },
+    async (request) => ({
+      items: (await service.listWaitingFor(requireActor(request))).map(toResponse)
+    })
   );
 
   app.get(
