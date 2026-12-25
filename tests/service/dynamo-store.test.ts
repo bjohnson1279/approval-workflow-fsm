@@ -48,13 +48,16 @@ describe.skipIf(!endpoint)('DynamoStore', () => {
 
   it('saves a request from submission to approval', async () => {
     const { request } = await service.submit('emp', 'full', threeDays);
-    expect(await store.getRequest(request.id)).toEqual(request);
+    expect(request).toMatchObject({ ...(await store.getRequest(request.id)) });
     expect(await store.listOpenRequestIds()).toContain(request.id);
     expect((await service.checkDeadlines()).failures).toEqual([]);
 
+    const waiting = await service.listWaitingFor('mgr');
+    expect(waiting.map((view) => view.id)).toEqual([request.id]);
+
     const done = await service.act('mgr', request.id, 'k', { type: 'APPROVE', stageId: 'manager' });
     expect(done.state.status).toBe('APPROVED');
-    expect(await store.getRequest(request.id)).toEqual(done);
+    expect(done).toMatchObject({ ...(await store.getRequest(request.id)) });
     expect(await store.listOpenRequestIds()).not.toContain(request.id);
   });
 

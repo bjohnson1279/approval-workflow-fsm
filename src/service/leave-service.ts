@@ -5,18 +5,18 @@ import {
   type OutboxEffect,
   type RejectionCode,
   type RequestData,
-  type StageDefinition,
   type WorkCalendar,
   type WorkflowDefinition,
   type WorkflowEvent,
   type WorkflowState
 } from '../domain/index.js';
+import { resolveEligibleApprovers } from '../domain/engine.js';
 import { countWorkingDays, MANAGER_ROLE } from './leave-policy.js';
 import type { Notification, Person, Store, StoredRequest } from './store.js';
 
 const MAX_ATTEMPTS = 4;
 const MAX_LEAVE_DAYS = 366;
-const TICK_BATCH = 10;
+const BATCH_SIZE = 25;
 
 export interface LeaveForm {
   leaveType: string;
@@ -30,6 +30,14 @@ export type LeaveAction =
   | { type: 'REJECT' | 'REQUEST_CHANGES'; stageId: string; reason: string }
   | { type: 'RESUBMIT'; leave?: LeaveForm | undefined; comment?: string | undefined }
   | { type: 'CANCEL'; reason?: string | undefined };
+
+/** A saved request with what its readers need besides. */
+export interface LeaveView extends StoredRequest {
+  submitterName: string;
+  waitingOn: string[];
+}
+
+type Directory = Pick<Store, 'getPerson' | 'getRoleMembers'>;
 
 export interface DeadlineCheckResult {
   checked: number;
@@ -66,7 +74,7 @@ export class LeaveService {
     actorId: string,
     idempotencyKey: string,
     form: LeaveForm
-  ): Promise<{ request: StoredRequest; created: boolean }> {
+  ): Promise<{ request: LeaveView; created: boolean }> {
     const submitter = await this.store.getPerson(actorId);
     if (!submitter) {
       throw new ProblemError(403, 'UNKNOWN_PERSON', 'You are not in the employee directory.');
@@ -75,7 +83,7 @@ export class LeaveService {
     const id = hash([actorId, idempotencyKey]).slice(0, 32);
     const fingerprint = hash([form.leaveType, form.startDate, form.endDate, form.note ?? null]);
     const existing = await this.findRetried(id, fingerprint);
-    if (existing) return { request: existing, created: false };
+    if (existing) return { request: await this.describe(existing), created: false };
 
     const data = toRequestData(this.policy.calendar, form);
     const createdAt = this.now().toISOString();
@@ -97,16 +105,37 @@ export class LeaveService {
       definition: this.policy,
       state: { ...state, outboxEffects: [] }
     };
-    const notifications = toNotifications(request, state.outboxEffects, createdAt);
-    if (await this.store.saveRequest(request, notifications)) return { request, created: true };
+    const notifications = toNotifications(request, state.outboxEffects, createdAt, roleAssignments);
+    if (await this.store.saveRequest(request, notifications)) {
+      return { request: toView(request, submitter, roleAssignments), created: true };
+    }
 
     const winner = await this.findRetried(id, fingerprint);
-    if (winner) return { request: winner, created: false };
+    if (winner) return { request: await this.describe(winner), created: false };
     throw busy();
   }
 
-  async get(actorId: string, id: string): Promise<StoredRequest> {
-    return (await this.load(actorId, id)).request;
+  async get(actorId: string, id: string): Promise<LeaveView> {
+    const { request, submitter, roleAssignments } = await this.load(actorId, id);
+    return toView(request, submitter, roleAssignments);
+  }
+
+  /**
+   * Requests that this person has to act on, longest waiting first: ones to decide, and their own
+   * that were sent back. Reads every open request, because who decides depends on the directory.
+   */
+  async listWaitingFor(actorId: string): Promise<LeaveView[]> {
+    const directory = cacheDirectory(this.store);
+    const views = await mapInBatches(await this.store.listOpenRequestIds(), async (id) => {
+      const request = await this.store.getRequest(id);
+      return request ? this.describe(request, directory) : null;
+    });
+    const waitingSince = ({ state }: LeaveView): string =>
+      state.stageEnteredAt ?? state.history.at(-1)?.timestamp ?? '';
+    return views
+      .filter((view) => view !== null)
+      .filter((view) => view.waitingOn.includes(actorId))
+      .sort((a, b) => Date.parse(waitingSince(a)) - Date.parse(waitingSince(b)));
   }
 
   async act(
@@ -114,15 +143,15 @@ export class LeaveService {
     id: string,
     idempotencyKey: string,
     action: LeaveAction
-  ): Promise<StoredRequest> {
+  ): Promise<LeaveView> {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const { request, roleAssignments } = await this.load(actorId, id);
+      const { request, submitter, roleAssignments } = await this.load(actorId, id);
       const { definition, state: initialState } = request;
 
       const lastEntry = initialState.history.at(-1);
       const alreadyCancelled =
         action.type === 'CANCEL' && lastEntry?.eventType === 'CANCEL' && lastEntry.actorId === actorId;
-      if (alreadyCancelled) return request;
+      if (alreadyCancelled) return toView(request, submitter, roleAssignments);
 
       const timestamp = this.timestampFor(initialState);
       const event = toEvent(actorId, idempotencyKey, action, timestamp, () =>
@@ -138,10 +167,12 @@ export class LeaveService {
       });
       throwIfRejected(rejectedEvents);
       if (action.type === 'RESUBMIT') assertCanBeApproved(definition, state, roleAssignments);
-      if (auditTrail.every((entry) => entry.outcome !== 'APPLIED')) return request;
+      if (auditTrail.every((entry) => entry.outcome !== 'APPLIED')) {
+        return toView(request, submitter, roleAssignments);
+      }
 
-      const next = await this.save(request, state, timestamp);
-      if (next) return next;
+      const next = await this.save(request, state, timestamp, roleAssignments);
+      if (next) return toView(next, submitter, roleAssignments);
     }
     throw busy();
   }
@@ -150,18 +181,14 @@ export class LeaveService {
   async checkDeadlines(): Promise<DeadlineCheckResult> {
     const ids = await this.store.listOpenRequestIds();
     const result: DeadlineCheckResult = { checked: ids.length, changed: 0, failures: [] };
-    for (let i = 0; i < ids.length; i += TICK_BATCH) {
-      await Promise.all(
-        ids.slice(i, i + TICK_BATCH).map(async (requestId) => {
-          try {
-            if (await this.checkDeadline(requestId)) result.changed++;
-          } catch (error) {
-            // One broken request must not stop the others.
-            result.failures.push({ requestId, error });
-          }
-        })
-      );
-    }
+    await mapInBatches(ids, async (requestId) => {
+      try {
+        if (await this.checkDeadline(requestId)) result.changed++;
+      } catch (error) {
+        // One broken request must not stop the others.
+        result.failures.push({ requestId, error });
+      }
+    });
     return result;
   }
 
@@ -188,22 +215,36 @@ export class LeaveService {
       state.currentStageId !== request.state.currentStageId
         ? request.definition.stages.find((stage) => stage.stageId === state.currentStageId)
         : undefined;
-    if (escalatedTo && !hasApprover(escalatedTo, state.submitterId, roleAssignments)) return false;
+    const strands =
+      escalatedTo !== undefined &&
+      resolveEligibleApprovers(
+        request.definition,
+        escalatedTo,
+        roleAssignments,
+        request.submitterId
+      ).length === 0;
+    if (strands) return false;
     // If someone acted meanwhile, the next check looks again.
-    return (await this.save(request, state, timestamp)) !== null;
+    return (await this.save(request, state, timestamp, roleAssignments)) !== null;
   }
 
   private async save(
     previous: StoredRequest,
     state: WorkflowState,
-    timestamp: string
+    timestamp: string,
+    roleAssignments: Record<string, string[]>
   ): Promise<StoredRequest | null> {
     const next: StoredRequest = {
       ...previous,
       version: previous.version + 1,
       state: { ...state, outboxEffects: [] }
     };
-    const notifications = toNotifications(next, state.outboxEffects, timestamp);
+    const notifications = toNotifications(
+      next,
+      state.outboxEffects,
+      timestamp,
+      roleAssignments
+    );
     return (await this.store.saveRequest(next, notifications)) ? next : null;
   }
 
@@ -211,7 +252,11 @@ export class LeaveService {
   private async load(
     actorId: string,
     id: string
-  ): Promise<{ request: StoredRequest; roleAssignments: Record<string, string[]> }> {
+  ): Promise<{
+    request: StoredRequest;
+    submitter: Person | null;
+    roleAssignments: Record<string, string[]>;
+  }> {
     const request = await this.store.getRequest(id);
     if (request) {
       const submitter = await this.store.getPerson(request.submitterId);
@@ -221,9 +266,18 @@ export class LeaveService {
         request.state.history.some((entry) => entry.actorId === actorId) ||
         request.definition.stages.some((stage) => stage.approverIds?.includes(actorId)) ||
         Object.values(roleAssignments).some((members) => members.includes(actorId));
-      if (isInvolved) return { request, roleAssignments };
+      if (isInvolved) return { request, submitter, roleAssignments };
     }
     throw new ProblemError(404, 'NOT_FOUND', 'There is no such leave request.');
+  }
+
+  private async describe(
+    request: StoredRequest,
+    directory: Directory = this.store
+  ): Promise<LeaveView> {
+    const submitter = await directory.getPerson(request.submitterId);
+    const roleAssignments = await this.resolveRoles(request.definition, submitter, directory);
+    return toView(request, submitter, roleAssignments);
   }
 
   private async findRetried(id: string, fingerprint: string): Promise<StoredRequest | null> {
@@ -240,7 +294,8 @@ export class LeaveService {
 
   private async resolveRoles(
     definition: WorkflowDefinition,
-    submitter: Person | null
+    submitter: Person | null,
+    directory: Directory = this.store
   ): Promise<Record<string, string[]>> {
     const roles = new Set([
       ...definition.stages.map((stage) => stage.approverRole),
@@ -248,7 +303,7 @@ export class LeaveService {
     ]);
     const entries = await Promise.all(
       [...roles].map(async (role): Promise<[string, string[]]> => {
-        if (role !== MANAGER_ROLE) return [role, await this.store.getRoleMembers(role)];
+        if (role !== MANAGER_ROLE) return [role, await directory.getRoleMembers(role)];
         return [role, submitter?.managerId ? [submitter.managerId] : []];
       })
     );
@@ -262,25 +317,62 @@ export class LeaveService {
   }
 }
 
-/** Whether this person may not decide on the stage because the request is their own. */
-export function isOwnRequest(
-  stage: StageDefinition | undefined,
-  submitterId: string | null,
-  personId: string
-): boolean {
-  // With ALL, the engine's own voting settings decide whether the submitter takes part.
-  return personId === submitterId && !stage?.allowSelfApproval && stage?.requiredApprovals !== 'ALL';
+/** Whoever has to act now, by the directory as it is today rather than when the request got there. */
+function resolveWaitingOn(
+  { definition, state, submitterId }: StoredRequest,
+  roleAssignments: Record<string, string[]>
+): string[] {
+  if (state.status === 'CHANGES_REQUESTED') return [submitterId];
+  const stage = definition.stages.find((s) => s.stageId === state.currentStageId);
+  if (!stage) return [];
+  const voters = new Set(
+    (state.stageVotes ?? []).filter((v) => v.stageId === stage.stageId).map((v) => v.actorId)
+  );
+  return resolveEligibleApprovers(definition, stage, roleAssignments, submitterId).filter(
+    (id) => !voters.has(id)
+  );
 }
 
-function hasApprover(
-  stage: StageDefinition,
-  submitterId: string | null,
+function toView(
+  request: StoredRequest,
+  submitter: Person | null,
   roleAssignments: Record<string, string[]>
-): boolean {
-  const approvers = stage.approverIds?.length
-    ? stage.approverIds
-    : (roleAssignments[stage.approverRole] ?? []);
-  return approvers.some((id) => stage.allowSelfApproval || id !== submitterId);
+): LeaveView {
+  return {
+    ...request,
+    submitterName: submitter?.name ?? request.submitterId,
+    waitingOn: resolveWaitingOn(request, roleAssignments)
+  };
+}
+
+/** Remembers answers, so that listing many requests looks each person and role up once. */
+function cacheDirectory(store: Store): Directory {
+  const people = new Map<string, Promise<Person | null>>();
+  const roles = new Map<string, Promise<string[]>>();
+  return {
+    getPerson: (id) => {
+      const person = people.get(id) ?? store.getPerson(id);
+      people.set(id, person);
+      return person;
+    },
+    getRoleMembers: (role) => {
+      const members = roles.get(role) ?? store.getRoleMembers(role);
+      roles.set(role, members);
+      return members;
+    }
+  };
+}
+
+/** Runs the work on every item, a few at a time. */
+async function mapInBatches<T, R>(
+  items: readonly T[],
+  work: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += BATCH_SIZE) {
+    results.push(...(await Promise.all(items.slice(i, i + BATCH_SIZE).map(work))));
+  }
+  return results;
 }
 
 /** The engine lets a stage without approvers wait, so refuse the request while someone can fix it. */
@@ -292,7 +384,7 @@ function assertCanBeApproved(
   const stuck = definition.stages.find(
     (stage) =>
       !state.skippedStageIds?.includes(stage.stageId) &&
-      !hasApprover(stage, state.submitterId, roleAssignments)
+      resolveEligibleApprovers(definition, stage, roleAssignments, state.submitterId).length === 0
   );
   if (stuck) {
     throw new ProblemError(
@@ -378,7 +470,8 @@ function throwIfRejected(
 function toNotifications(
   request: StoredRequest,
   effects: readonly OutboxEffect[],
-  createdAt: string
+  createdAt: string,
+  roleAssignments: Record<string, string[]>
 ): Notification[] {
   const escalatedTo = new Set(
     effects.filter((e) => e.type === 'NOTIFY_ESCALATION').map((e) => e.recipientId)
@@ -391,10 +484,19 @@ function toNotifications(
         effect.type === 'NOTIFY_APPROVER' ||
         effect.type === 'NOTIFY_ESCALATION' ||
         effect.type === 'REMIND_APPROVER';
-      if (!asksForDecision) return true;
+      if (!asksForDecision || effect.recipientId !== request.submitterId) return true;
+      // The engine also lists submitters who may not decide on their own request.
       const stageId = effect.type === 'NOTIFY_ESCALATION' ? effect.toStageId : effect.stageId;
       const stage = request.definition.stages.find((s) => s.stageId === stageId);
-      return !isOwnRequest(stage, request.submitterId, effect.recipientId);
+      return (
+        stage !== undefined &&
+        resolveEligibleApprovers(
+          request.definition,
+          stage,
+          roleAssignments,
+          request.submitterId
+        ).includes(effect.recipientId)
+      );
     })
     .map((effect) => ({ id: randomUUID(), requestId: request.id, effect, createdAt }));
 }

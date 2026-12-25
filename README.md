@@ -418,6 +418,7 @@ flowchart LR
 | Call | What it does |
 | --- | --- |
 | `POST /v1/leave-requests` | Submits `{ "leaveType": "VACATION", "startDate": "2027-03-01", "endDate": "2027-03-03", "note": "..." }` |
+| `GET /v1/leave-requests?waitingFor=me` | Lists the requests that wait for the caller, longest waiting first: ones to decide, and their own that were sent back for changes |
 | `GET /v1/leave-requests/{id}` | Shows a request to its submitter, their manager, HR and anyone who acted on it. Everyone else gets a 404. |
 | `POST /v1/leave-requests/{id}/actions` | Sends `{ "type": "APPROVE", "stageId": "manager" }`, or `REJECT`, `REQUEST_CHANGES`, `RESUBMIT` or `CANCEL` |
 
@@ -426,6 +427,7 @@ flowchart LR
 - **Policy:** `src/service/leave-policy.ts` holds the rules. By default the submitter's manager approves, and HR also approves unpaid leave and leave over 5 working days. A manager who takes more than 16 working hours loses the request to HR. Set your own time zone and holidays there.
 - **Policy changes:** They apply to new requests. Running requests keep the policy they were submitted under.
 - **No approver:** A request is refused if nobody could approve a step it needs, for example unpaid leave for the only person in HR. A late request isn't escalated if nobody could decide it there.
+- **Waiting list:** It follows the directory as it is now, so a new manager or HR member sees requests that were already waiting. Each call reads every open request, which suits hundreds of them, not many thousands.
 - **Email:** Each message is sent at least once, so a crash at the wrong moment can repeat one. Messages that keep failing go to the `FailedNotifications` queue. The kind of leave is never in an email.
 - **Role size:** One save covers a request and its notifications, up to 100 items, so keep an approving role under 100 people.
 
@@ -441,6 +443,8 @@ curl -s localhost:3000/v1/leave-requests -H 'x-user-id: emp-1' -H 'idempotency-k
 curl -s localhost:3000/v1/leave-requests/<id>/actions -H 'x-user-id: mgr-1' -H 'idempotency-key: 1' \
   -H 'content-type: application/json' -d '{"type":"APPROVE","stageId":"manager"}'
 ```
+
+To see what waits for someone, run `curl -s 'localhost:3000/v1/leave-requests?waitingFor=me' -H 'x-user-id: mgr-1'`.
 
 This keeps everything in memory, prints emails to the log and believes the `x-user-id` header. The deployed service ignores that header.
 
