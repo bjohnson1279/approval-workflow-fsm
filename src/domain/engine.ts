@@ -9,8 +9,10 @@ import {
   type OutboxEffect,
   type RejectedEvent,
   type RejectionCode,
+  type RoleAssignments,
   type StageDefinition,
   type TerminalStatus,
+  type TransitionEntry,
   type WorkflowDefinition,
   type WorkflowEvent,
   type WorkflowState,
@@ -43,6 +45,7 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
       activeDelegations: [],
       processedEventKeys: [],
       history: [],
+      lastEventAt: null,
       outboxEffects: []
     };
   }
@@ -57,7 +60,9 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
     activeDelegations: initialState.activeDelegations.map((d) => ({ ...d })),
     processedEventKeys: [...initialState.processedEventKeys],
     history: initialState.history.map((h) => ({ ...h })),
-    outboxEffects: initialState.outboxEffects.map((e) => ({ ...e }))
+    lastEventAt: initialState.lastEventAt ?? initialState.history.at(-1)?.timestamp ?? null,
+    // Earlier effects were already handed to the caller; repeating them would notify twice.
+    outboxEffects: []
   };
 }
 
@@ -79,6 +84,51 @@ function getEventActorId(event: WorkflowEvent): string | null {
   }
 }
 
+function resolveRoleMembers(role: string, roleAssignments: RoleAssignments): readonly string[] {
+  return Object.hasOwn(roleAssignments, role) ? (roleAssignments[role] ?? []) : [];
+}
+
+/** Explicit `approverIds` win; otherwise the stage belongs to the members of `approverRole`. */
+function resolveBaseApprovers(
+  stage: StageDefinition,
+  roleAssignments: RoleAssignments
+): readonly string[] {
+  return stage.approverIds && stage.approverIds.length > 0
+    ? stage.approverIds
+    : resolveRoleMembers(stage.approverRole, roleAssignments);
+}
+
+/**
+ * Derives the stages already satisfied, given that `approvedStageId` is being approved now.
+ * An approval made after an escalation satisfies both the stage that approved and the stage
+ * the escalation started from. Stages that were jumped over, or that only stood in and then
+ * timed out themselves, still need their own approval.
+ */
+function resolveCompletedStages(
+  history: readonly TransitionEntry[],
+  approvedStageId: string
+): Set<string> {
+  const completed = new Set<string>();
+  let escalationOrigin: string | null = null;
+
+  const complete = (stageId: string): void => {
+    completed.add(stageId);
+    if (escalationOrigin !== null) completed.add(escalationOrigin);
+    escalationOrigin = null;
+  };
+
+  for (const entry of history) {
+    if (entry.escalated) {
+      escalationOrigin ??= entry.fromStageId;
+    } else if (entry.eventType === 'APPROVE' && entry.fromStageId !== null) {
+      complete(entry.fromStageId);
+    }
+  }
+  complete(approvedStageId);
+
+  return completed;
+}
+
 /**
  * Resolves the effective assigned approver IDs for a stage at a given timestamp.
  * When `stage.allowDelegation` is true, any base approver with an active
@@ -87,9 +137,10 @@ function getEventActorId(event: WorkflowEvent): string | null {
 function resolveAssignedApprovers(
   stage: StageDefinition,
   delegations: readonly DelegationRule[],
+  roleAssignments: RoleAssignments,
   atTimestampMs: number
 ): { approverIds: string[]; forwardedPairs: Array<{ fromActorId: string; toActorId: string }> } {
-  const baseApprovers = stage.approverIds ?? [];
+  const baseApprovers = resolveBaseApprovers(stage, roleAssignments);
   if (baseApprovers.length === 0) {
     return { approverIds: [], forwardedPairs: [] };
   }
@@ -140,14 +191,19 @@ function checkApproverAuthorization(
   actorId: string,
   stage: StageDefinition,
   delegations: readonly DelegationRule[],
+  roleAssignments: RoleAssignments,
   activeStageDelegations: readonly ActiveStageDelegation[],
   atTimestampMs: number
 ): AuthorizationResult {
-  const baseApprovers = stage.approverIds ?? [];
+  const baseApprovers = resolveBaseApprovers(stage, roleAssignments);
 
-  // Open stage (no explicit approverIds configured) allows any non-submitter actor.
+  // Fail closed: with no approvers and no known role members, nobody may act.
   if (baseApprovers.length === 0) {
-    return { authorized: true };
+    return {
+      authorized: false,
+      code: 'UNAUTHORIZED_APPROVER',
+      message: `Stage '${stage.stageId}' has no approverIds and no members in roleAssignments for role '${stage.approverRole}'.`
+    };
   }
 
   // Direct stage approver is always authorized.
@@ -240,13 +296,18 @@ function findStage(
  * HR approval workflows.
  */
 export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflowResult {
-  const { definition, initialState, events, delegations = [], asOfTimestamp } = input;
+  const { definition, initialState, events, delegations = [], roleAssignments = {}, asOfTimestamp } = input;
   const terminalStates = definition.terminalStates ?? DEFAULT_TERMINAL_STATES;
 
   const state = cloneInitialState(initialState);
   const rejectedEvents: RejectedEvent[] = [];
   const auditTrail: AuditEntry[] = [];
   let sequence = 0;
+
+  const isBeforeLastEvent = (timestampMs: number): boolean => {
+    const lastMs = state.lastEventAt ? parseTimestampMs(state.lastEventAt) : null;
+    return lastMs !== null && timestampMs < lastMs;
+  };
 
   const recordRejection = (
     event: WorkflowEvent,
@@ -308,6 +369,23 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return;
     }
 
+    if (isBeforeLastEvent(asOfMs)) {
+      auditTrail.push({
+        sequence: ++sequence,
+        eventType: 'TICK_SLA',
+        timestamp: event.asOfTimestamp,
+        actorId: null,
+        outcome: 'NOOP',
+        fromStatus,
+        toStatus: state.status,
+        fromStageId,
+        toStageId: state.currentStageId,
+        details: `SLA check is older than the latest event (${state.lastEventAt}); skipped.`
+      });
+      return;
+    }
+    state.lastEventAt = event.asOfTimestamp;
+
     const currentStage = findStage(definition, state.currentStageId);
     if (!currentStage) {
       recordRejection(
@@ -354,7 +432,12 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return;
     }
 
-    const { approverIds } = resolveAssignedApprovers(escalationStage, delegations, asOfMs);
+    const { approverIds } = resolveAssignedApprovers(
+      escalationStage,
+      delegations,
+      roleAssignments,
+      asOfMs
+    );
 
     state.currentStageId = escalationStage.stageId;
     state.stageEnteredAt = event.asOfTimestamp;
@@ -440,6 +523,26 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       continue;
     }
 
+    // Order guard: a backdated event could otherwise revive an expired delegation.
+    // SLA ticks are exempt here because applySlaTick skips stale ones without rejecting.
+    if (event.type !== 'TICK_SLA') {
+      const eventMs = parseTimestampMs(event.timestamp);
+      if (eventMs === null) {
+        recordRejection(event, 'INVALID_TIMESTAMP', `Invalid ${event.type} timestamp.`);
+        continue;
+      }
+      if (isBeforeLastEvent(eventMs)) {
+        recordRejection(
+          event,
+          'OUT_OF_ORDER_EVENT',
+          `${event.type} at ${event.timestamp} is earlier than the latest event (${state.lastEventAt}).`
+        );
+        continue;
+      }
+    }
+
+    const historyLength = state.history.length;
+
     switch (event.type) {
       case 'SUBMIT': {
         if (state.status !== 'DRAFT') {
@@ -461,13 +564,27 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
+        if (new Set(definition.stages.map((s) => s.stageId)).size !== definition.stages.length) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            'Workflow definition must not repeat a stageId.'
+          );
+          break;
+        }
+
         const submitMs = parseTimestampMs(event.timestamp);
         if (submitMs === null) {
           recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid SUBMIT timestamp.');
           break;
         }
 
-        const { approverIds } = resolveAssignedApprovers(firstStage, delegations, submitMs);
+        const { approverIds } = resolveAssignedApprovers(
+          firstStage,
+          delegations,
+          roleAssignments,
+          submitMs
+        );
 
         state.status = 'PENDING';
         state.submitterId = event.actorId;
@@ -524,10 +641,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
-        const currentStageIndex = definition.stages.findIndex(
-          (s) => s.stageId === state.currentStageId
-        );
-        const currentStage = currentStageIndex >= 0 ? definition.stages[currentStageIndex] : undefined;
+        const currentStage = findStage(definition, state.currentStageId);
         if (!currentStage) {
           recordRejection(
             event,
@@ -562,6 +676,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           event.actorId,
           currentStage,
           delegations,
+          roleAssignments,
           state.activeDelegations,
           approveMs
         );
@@ -572,9 +687,15 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
 
         state.processedEventKeys.push(event.idempotencyKey);
 
-        const nextStage = definition.stages[currentStageIndex + 1];
+        const completedStages = resolveCompletedStages(state.history, currentStage.stageId);
+        const nextStage = definition.stages.find((s) => !completedStages.has(s.stageId));
         if (nextStage) {
-          const { approverIds } = resolveAssignedApprovers(nextStage, delegations, approveMs);
+          const { approverIds } = resolveAssignedApprovers(
+            nextStage,
+            delegations,
+            roleAssignments,
+            approveMs
+          );
 
           state.status = 'PENDING';
           state.currentStageId = nextStage.stageId;
@@ -692,6 +813,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           event.actorId,
           currentStage,
           delegations,
+          roleAssignments,
           state.activeDelegations,
           rejectMs
         );
@@ -801,6 +923,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           event.fromActorId,
           currentStage,
           delegations,
+          roleAssignments,
           state.activeDelegations,
           tsMs
         );
@@ -867,6 +990,22 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
+        // A DRAFT has no recorded owner yet, so only submitted requests can be checked.
+        const mayCancel =
+          state.submitterId === null ||
+          event.actorId === state.submitterId ||
+          (definition.cancellerRoles ?? []).some((role) =>
+            resolveRoleMembers(role, roleAssignments).includes(event.actorId)
+          );
+        if (!mayCancel) {
+          recordRejection(
+            event,
+            'UNAUTHORIZED_CANCELLER',
+            `Actor '${event.actorId}' is neither the submitter nor a member of a canceller role.`
+          );
+          break;
+        }
+
         state.status = 'CANCELLED';
         state.currentStageId = null;
         state.stageEnteredAt = null;
@@ -914,6 +1053,11 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         break;
       }
     }
+
+    // Every accepted event adds history; rejected ones must not move the clock.
+    if (event.type !== 'TICK_SLA' && state.history.length > historyLength) {
+      state.lastEventAt = event.timestamp;
+    }
   }
 
   // If a top-level `asOfTimestamp` is provided and the workflow is still PENDING,
@@ -927,6 +1071,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     initialState: initialState ?? null,
     events,
     delegations,
+    roleAssignments: input.roleAssignments,
     asOfTimestamp: asOfTimestamp ?? null
   });
 

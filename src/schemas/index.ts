@@ -30,7 +30,8 @@ export const WorkflowDefinitionSchema = z
     workflowId: z.string().min(1),
     name: z.string().min(1),
     stages: z.array(StageDefinitionSchema).min(1),
-    terminalStates: z.array(TerminalStatusSchema).min(1).optional()
+    terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
+    cancellerRoles: z.array(z.string().min(1)).optional()
   })
   .strict();
 
@@ -185,6 +186,7 @@ export const WorkflowStateSchema = z
     activeDelegations: z.array(ActiveStageDelegationSchema),
     processedEventKeys: z.array(z.string()),
     history: z.array(TransitionEntrySchema),
+    lastEventAt: z.string().nullable().optional(),
     outboxEffects: z.array(OutboxEffectSchema)
   })
   .strict();
@@ -195,6 +197,7 @@ export const EvaluateWorkflowRequestSchema = z
     initialState: WorkflowStateSchema.optional(),
     events: z.array(WorkflowEventSchema),
     delegations: z.array(DelegationRuleSchema).optional(),
+    roleAssignments: z.record(z.array(z.string().min(1))).optional(),
     asOfTimestamp: isoTimestampSchema.optional()
   })
   .strict();
@@ -208,6 +211,8 @@ export const RejectedEventSchema = z
       'INVALID_TRANSITION',
       'STAGE_MISMATCH',
       'UNAUTHORIZED_APPROVER',
+      'UNAUTHORIZED_CANCELLER',
+      'OUT_OF_ORDER_EVENT',
       'DELEGATION_NOT_ALLOWED',
       'DELEGATION_EXPIRED',
       'NO_ESCALATION_STAGE',
