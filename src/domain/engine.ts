@@ -1,4 +1,5 @@
 import { computeSnapshotId } from './canonical.js';
+import { parseTimestampMs, resolveRoleMembers } from './shared.js';
 import {
   DEFAULT_TERMINAL_STATES,
   type ActiveStageDelegation,
@@ -20,11 +21,6 @@ import {
 } from './types.js';
 
 const MS_PER_HOUR = 3_600_000;
-
-function parseTimestampMs(iso: string): number | null {
-  const ms = Date.parse(iso);
-  return Number.isNaN(ms) ? null : ms;
-}
 
 function isTerminalStatus(
   status: WorkflowStatus,
@@ -82,10 +78,6 @@ function getEventActorId(event: WorkflowEvent): string | null {
     case 'TICK_SLA':
       return null;
   }
-}
-
-function resolveRoleMembers(role: string, roleAssignments: RoleAssignments): readonly string[] {
-  return Object.hasOwn(roleAssignments, role) ? (roleAssignments[role] ?? []) : [];
 }
 
 /** Explicit `approverIds` win; otherwise the stage belongs to the members of `approverRole`. */

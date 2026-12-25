@@ -1,4 +1,6 @@
 export { canonicalStringify, computeSnapshotId } from './canonical.js';
+export { evaluateChecklist } from './checklist.js';
+export type * from './checklist-types.js';
 export { evaluateWorkflow } from './engine.js';
 export {
   DEFAULT_TERMINAL_STATES,
