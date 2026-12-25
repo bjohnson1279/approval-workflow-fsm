@@ -197,7 +197,7 @@ export const EvaluateWorkflowRequestSchema = z
     initialState: WorkflowStateSchema.optional(),
     events: z.array(WorkflowEventSchema),
     delegations: z.array(DelegationRuleSchema).optional(),
-    roleAssignments: z.record(z.array(z.string().min(1))).optional(),
+    roleAssignments: z.record(z.string(), z.array(z.string().min(1))).optional(),
     asOfTimestamp: isoTimestampSchema.optional()
   })
   .strict();
