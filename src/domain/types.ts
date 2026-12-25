@@ -24,6 +24,8 @@ export interface WorkflowDefinition {
   name: string;
   stages: readonly StageDefinition[];
   terminalStates?: readonly TerminalStatus[];
+  /** Roles that may cancel a submitted request, in addition to its submitter. */
+  cancellerRoles?: readonly string[];
 }
 
 export interface SubmitEvent {
@@ -85,6 +87,9 @@ export interface DelegationRule {
   startAt: string;
   endAt: string;
 }
+
+/** Maps a role name to the actor IDs that hold it. */
+export type RoleAssignments = Readonly<Record<string, readonly string[]>>;
 
 export interface ActiveStageDelegation {
   fromActorId: string;
@@ -156,6 +161,9 @@ export interface WorkflowState {
   activeDelegations: ActiveStageDelegation[];
   processedEventKeys: string[];
   history: TransitionEntry[];
+  /** Latest accepted event or SLA check time. Absent on state saved by older versions. */
+  lastEventAt?: string | null | undefined;
+  /** Effects produced by this evaluation only; effects in a supplied initialState are not repeated. */
   outboxEffects: OutboxEffect[];
 }
 
@@ -165,6 +173,8 @@ export type RejectionCode =
   | 'INVALID_TRANSITION'
   | 'STAGE_MISMATCH'
   | 'UNAUTHORIZED_APPROVER'
+  | 'UNAUTHORIZED_CANCELLER'
+  | 'OUT_OF_ORDER_EVENT'
   | 'DELEGATION_NOT_ALLOWED'
   | 'DELEGATION_EXPIRED'
   | 'NO_ESCALATION_STAGE'
@@ -197,6 +207,8 @@ export interface EvaluateWorkflowInput {
   initialState?: WorkflowState;
   events: readonly WorkflowEvent[];
   delegations?: readonly DelegationRule[];
+  /** Role membership, supplied by a trusted caller. Used for stages without approverIds. */
+  roleAssignments?: RoleAssignments;
   asOfTimestamp?: string;
 }
 

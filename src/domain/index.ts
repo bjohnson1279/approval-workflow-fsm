@@ -19,6 +19,7 @@ export {
   type RejectEvent,
   type RejectedEvent,
   type RejectionCode,
+  type RoleAssignments,
   type StageDefinition,
   type SubmitEvent,
   type TerminalStatus,

@@ -19,7 +19,7 @@ stateDiagram-v2
     DRAFT --> CANCELLED : CANCEL
 
     state "PENDING [Stage N]" as PENDING
-    PENDING --> PENDING : APPROVE (advance to Stage N+1)
+    PENDING --> PENDING : APPROVE (advance to next unapproved stage)
     PENDING --> PENDING : DELEGATE (add delegate)
     PENDING --> PENDING : TICK_SLA (elapsedHours >= slaHours -> escalationStageId)
     PENDING --> APPROVED : APPROVE (final stage)
@@ -89,6 +89,7 @@ stateDiagram-v2
     "assignedApproverIds": ["head-1"],
     "activeDelegations": [],
     "processedEventKeys": ["approve-mgr-1"],
+    "lastEventAt": "2026-06-01T11:00:00.000Z",
     "history": [
       {
         "fromStatus": "DRAFT",
@@ -170,6 +171,16 @@ stateDiagram-v2
   ]
 }
 ```
+
+## Approval Rules
+
+- **Approvers:** A stage's `approverIds` decide who can act. If it has none, members of its `approverRole` can act, as listed in the request's `roleAssignments` (for example `{ "HR": ["hr-1", "hr-2"] }`). If neither names anyone, every approval is rejected.
+- **Cancelling:** Only the submitter, or a member of one of the definition's `cancellerRoles`, can cancel a submitted request. A draft has no recorded submitter, so the caller must control who can cancel it.
+- **Escalation:** An approval after an escalation counts for the stage that approved and the stage that timed out. Any stage that was jumped over is still asked. Progress is read from `state.history`, so save it in full.
+- **Event order:** An event earlier than `state.lastEventAt` is rejected as `OUT_OF_ORDER_EVENT`, and an older `TICK_SLA` is skipped. The engine has no clock, so set timestamps on your server and never accept them from the user.
+- **Notifications:** `outboxEffects` holds only what the current call produced. Save the state and queue its effects together. Replaying all events without `initialState` produces every effect again.
+
+The engine trusts `actorId`, `roleAssignments`, and `initialState`. The calling service must verify who is acting before it sends them.
 
 ## Four Deployment Targets
 
