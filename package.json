@@ -1,0 +1,54 @@
+{
+  "name": "approval-workflow-fsm",
+  "version": "1.0.0",
+  "description": "Pure, zero-I/O deterministic TypeScript finite state machine for multi-step HR approval workflows.",
+  "type": "module",
+  "main": "./dist/domain/index.js",
+  "types": "./dist/domain/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/domain/index.d.ts",
+      "import": "./dist/domain/index.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas/index.d.ts",
+      "import": "./dist/schemas/index.js"
+    },
+    "./api": {
+      "types": "./dist/api/app.d.ts",
+      "import": "./dist/api/app.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "@fastify/aws-lambda": "^6.1.0",
+    "@fastify/swagger": "^9.4.2",
+    "@fastify/swagger-ui": "^5.2.2",
+    "fastify": "^5.2.1",
+    "fastify-type-provider-zod": "^4.0.2"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.147",
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.6"
+  }
+}

@@ -1,0 +1,938 @@
+import { computeSnapshotId } from './canonical.js';
+import {
+  DEFAULT_TERMINAL_STATES,
+  type ActiveStageDelegation,
+  type AuditEntry,
+  type DelegationRule,
+  type EvaluateWorkflowInput,
+  type EvaluateWorkflowResult,
+  type OutboxEffect,
+  type RejectedEvent,
+  type RejectionCode,
+  type StageDefinition,
+  type TerminalStatus,
+  type WorkflowDefinition,
+  type WorkflowEvent,
+  type WorkflowState,
+  type WorkflowStatus
+} from './types.js';
+
+const MS_PER_HOUR = 3_600_000;
+
+function parseTimestampMs(iso: string): number | null {
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function isTerminalStatus(
+  status: WorkflowStatus,
+  terminalStates: readonly TerminalStatus[]
+): status is TerminalStatus {
+  return (terminalStates as readonly string[]).includes(status);
+}
+
+function cloneInitialState(initialState?: WorkflowState): WorkflowState {
+  if (!initialState) {
+    return {
+      snapshotId: '',
+      status: 'DRAFT',
+      submitterId: null,
+      currentStageId: null,
+      stageEnteredAt: null,
+      assignedApproverIds: [],
+      activeDelegations: [],
+      processedEventKeys: [],
+      history: [],
+      outboxEffects: []
+    };
+  }
+
+  return {
+    snapshotId: initialState.snapshotId,
+    status: initialState.status,
+    submitterId: initialState.submitterId,
+    currentStageId: initialState.currentStageId,
+    stageEnteredAt: initialState.stageEnteredAt,
+    assignedApproverIds: [...initialState.assignedApproverIds],
+    activeDelegations: initialState.activeDelegations.map((d) => ({ ...d })),
+    processedEventKeys: [...initialState.processedEventKeys],
+    history: initialState.history.map((h) => ({ ...h })),
+    outboxEffects: initialState.outboxEffects.map((e) => ({ ...e }))
+  };
+}
+
+function getEventTimestamp(event: WorkflowEvent): string {
+  return event.type === 'TICK_SLA' ? event.asOfTimestamp : event.timestamp;
+}
+
+function getEventActorId(event: WorkflowEvent): string | null {
+  switch (event.type) {
+    case 'SUBMIT':
+    case 'APPROVE':
+    case 'REJECT':
+    case 'CANCEL':
+      return event.actorId;
+    case 'DELEGATE':
+      return event.fromActorId;
+    case 'TICK_SLA':
+      return null;
+  }
+}
+
+/**
+ * Resolves the effective assigned approver IDs for a stage at a given timestamp.
+ * When `stage.allowDelegation` is true, any base approver with an active
+ * out-of-office `DelegationRule` is transparently forwarded to `rule.toActorId`.
+ */
+function resolveAssignedApprovers(
+  stage: StageDefinition,
+  delegations: readonly DelegationRule[],
+  atTimestampMs: number
+): { approverIds: string[]; forwardedPairs: Array<{ fromActorId: string; toActorId: string }> } {
+  const baseApprovers = stage.approverIds ?? [];
+  if (baseApprovers.length === 0) {
+    return { approverIds: [], forwardedPairs: [] };
+  }
+
+  const resolved = new Set<string>();
+  const forwardedPairs: Array<{ fromActorId: string; toActorId: string }> = [];
+
+  for (const baseId of baseApprovers) {
+    if (!stage.allowDelegation) {
+      resolved.add(baseId);
+      continue;
+    }
+
+    const activeRules = delegations.filter((rule) => {
+      if (rule.fromActorId !== baseId) return false;
+      const startMs = parseTimestampMs(rule.startAt);
+      const endMs = parseTimestampMs(rule.endAt);
+      if (startMs === null || endMs === null) return false;
+      return atTimestampMs >= startMs && atTimestampMs <= endMs;
+    });
+
+    if (activeRules.length > 0) {
+      for (const rule of activeRules) {
+        resolved.add(rule.toActorId);
+        forwardedPairs.push({ fromActorId: baseId, toActorId: rule.toActorId });
+      }
+    } else {
+      resolved.add(baseId);
+    }
+  }
+
+  return {
+    approverIds: Array.from(resolved),
+    forwardedPairs
+  };
+}
+
+type AuthorizationResult =
+  | { authorized: true }
+  | { authorized: false; code: 'DELEGATION_EXPIRED' | 'UNAUTHORIZED_APPROVER'; message: string };
+
+/**
+ * Checks whether `actorId` is authorized to act on `stage` at `atTimestampMs`,
+ * considering direct stage approvers, active out-of-office `DelegationRule`s,
+ * and active explicit `DELEGATE` events.
+ */
+function checkApproverAuthorization(
+  actorId: string,
+  stage: StageDefinition,
+  delegations: readonly DelegationRule[],
+  activeStageDelegations: readonly ActiveStageDelegation[],
+  atTimestampMs: number
+): AuthorizationResult {
+  const baseApprovers = stage.approverIds ?? [];
+
+  // Open stage (no explicit approverIds configured) allows any non-submitter actor.
+  if (baseApprovers.length === 0) {
+    return { authorized: true };
+  }
+
+  // Direct stage approver is always authorized.
+  if (baseApprovers.includes(actorId)) {
+    return { authorized: true };
+  }
+
+  if (stage.allowDelegation) {
+    // Check out-of-office DelegationRule entries for any base approver.
+    const matchingRules = delegations.filter(
+      (rule) => rule.toActorId === actorId && baseApprovers.includes(rule.fromActorId)
+    );
+
+    if (matchingRules.length > 0) {
+      const hasActiveRule = matchingRules.some((rule) => {
+        const startMs = parseTimestampMs(rule.startAt);
+        const endMs = parseTimestampMs(rule.endAt);
+        if (startMs === null || endMs === null) return false;
+        return atTimestampMs >= startMs && atTimestampMs <= endMs;
+      });
+
+      if (hasActiveRule) {
+        return { authorized: true };
+      }
+
+      return {
+        authorized: false,
+        code: 'DELEGATION_EXPIRED',
+        message: `Delegation rule for actor '${actorId}' on stage '${stage.stageId}' is not active at the event timestamp.`
+      };
+    }
+
+    // Check explicit DELEGATE events recorded on this stage.
+    const matchingStageDelegations = activeStageDelegations.filter(
+      (d) => d.stageId === stage.stageId && d.toActorId === actorId
+    );
+
+    if (matchingStageDelegations.length > 0) {
+      const hasActiveStageDelegation = matchingStageDelegations.some((d) => {
+        const createdMs = parseTimestampMs(d.createdAt);
+        const expiresMs = parseTimestampMs(d.expiresAt);
+        if (createdMs === null || expiresMs === null) return false;
+        return atTimestampMs >= createdMs && atTimestampMs <= expiresMs;
+      });
+
+      if (hasActiveStageDelegation) {
+        return { authorized: true };
+      }
+
+      return {
+        authorized: false,
+        code: 'DELEGATION_EXPIRED',
+        message: `Stage delegation for actor '${actorId}' on stage '${stage.stageId}' has expired.`
+      };
+    }
+  }
+
+  return {
+    authorized: false,
+    code: 'UNAUTHORIZED_APPROVER',
+    message: `Actor '${actorId}' is not an authorized approver for stage '${stage.stageId}'.`
+  };
+}
+
+function buildStageNotifications(
+  workflowId: string,
+  stage: StageDefinition,
+  approverIds: readonly string[],
+  reason?: string
+): OutboxEffect[] {
+  return approverIds.map((recipientId) => ({
+    type: 'NOTIFY_APPROVER',
+    recipientId,
+    stageId: stage.stageId,
+    workflowId,
+    ...(reason !== undefined ? { reason } : {})
+  }));
+}
+
+function findStage(
+  definition: WorkflowDefinition,
+  stageId: string | null
+): StageDefinition | undefined {
+  if (!stageId) return undefined;
+  return definition.stages.find((s) => s.stageId === stageId);
+}
+
+/**
+ * Pure, zero-I/O deterministic finite state machine evaluator for multi-step
+ * HR approval workflows.
+ */
+export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflowResult {
+  const { definition, initialState, events, delegations = [], asOfTimestamp } = input;
+  const terminalStates = definition.terminalStates ?? DEFAULT_TERMINAL_STATES;
+
+  const state = cloneInitialState(initialState);
+  const rejectedEvents: RejectedEvent[] = [];
+  const auditTrail: AuditEntry[] = [];
+  let sequence = 0;
+
+  const recordRejection = (
+    event: WorkflowEvent,
+    code: RejectionCode,
+    message: string
+  ): void => {
+    rejectedEvents.push({ event, code, message });
+    auditTrail.push({
+      sequence: ++sequence,
+      eventType: event.type,
+      timestamp: getEventTimestamp(event),
+      actorId: getEventActorId(event),
+      outcome: 'REJECTED',
+      fromStatus: state.status,
+      toStatus: state.status,
+      fromStageId: state.currentStageId,
+      toStageId: state.currentStageId,
+      details: `${code}: ${message}`
+    });
+  };
+
+  const applySlaTick = (event: { type: 'TICK_SLA'; asOfTimestamp: string }): void => {
+    const fromStatus = state.status;
+    const fromStageId = state.currentStageId;
+
+    if (isTerminalStatus(state.status, terminalStates)) {
+      recordRejection(
+        event,
+        'TERMINAL_STATE_IMMUTABLE',
+        `Workflow is in terminal state '${state.status}' and cannot process TICK_SLA.`
+      );
+      return;
+    }
+
+    if (state.status !== 'PENDING' || !state.currentStageId || !state.stageEnteredAt) {
+      auditTrail.push({
+        sequence: ++sequence,
+        eventType: 'TICK_SLA',
+        timestamp: event.asOfTimestamp,
+        actorId: null,
+        outcome: 'NOOP',
+        fromStatus,
+        toStatus: state.status,
+        fromStageId,
+        toStageId: state.currentStageId,
+        details: 'Workflow is not in PENDING state; SLA check skipped.'
+      });
+      return;
+    }
+
+    const asOfMs = parseTimestampMs(event.asOfTimestamp);
+    const enteredMs = parseTimestampMs(state.stageEnteredAt);
+    if (asOfMs === null || enteredMs === null) {
+      recordRejection(
+        event,
+        'INVALID_TIMESTAMP',
+        'Invalid ISO-8601 timestamp provided for SLA evaluation.'
+      );
+      return;
+    }
+
+    const currentStage = findStage(definition, state.currentStageId);
+    if (!currentStage) {
+      recordRejection(
+        event,
+        'INVALID_WORKFLOW_DEFINITION',
+        `Current stage '${state.currentStageId}' was not found in workflow definition.`
+      );
+      return;
+    }
+
+    const elapsedHours = (asOfMs - enteredMs) / MS_PER_HOUR;
+    if (elapsedHours < currentStage.slaHours) {
+      auditTrail.push({
+        sequence: ++sequence,
+        eventType: 'TICK_SLA',
+        timestamp: event.asOfTimestamp,
+        actorId: null,
+        outcome: 'NOOP',
+        fromStatus,
+        toStatus: state.status,
+        fromStageId,
+        toStageId: state.currentStageId,
+        details: `SLA not breached (${elapsedHours.toFixed(2)}h < ${currentStage.slaHours}h).`
+      });
+      return;
+    }
+
+    if (!currentStage.escalationStageId) {
+      recordRejection(
+        event,
+        'NO_ESCALATION_STAGE',
+        `Stage '${currentStage.stageId}' exceeded SLA (${currentStage.slaHours}h) but has no escalationStageId configured.`
+      );
+      return;
+    }
+
+    const escalationStage = findStage(definition, currentStage.escalationStageId);
+    if (!escalationStage) {
+      recordRejection(
+        event,
+        'NO_ESCALATION_STAGE',
+        `Configured escalationStageId '${currentStage.escalationStageId}' does not exist in workflow definition.`
+      );
+      return;
+    }
+
+    const { approverIds } = resolveAssignedApprovers(escalationStage, delegations, asOfMs);
+
+    state.currentStageId = escalationStage.stageId;
+    state.stageEnteredAt = event.asOfTimestamp;
+    state.assignedApproverIds = approverIds;
+
+    state.history.push({
+      fromStatus,
+      toStatus: 'PENDING',
+      fromStageId,
+      toStageId: escalationStage.stageId,
+      eventType: 'TICK_SLA',
+      actorId: null,
+      timestamp: event.asOfTimestamp,
+      reason: `SLA breached after ${elapsedHours.toFixed(2)}h (limit: ${currentStage.slaHours}h)`,
+      escalated: true
+    });
+
+    for (const recipientId of approverIds) {
+      state.outboxEffects.push({
+        type: 'NOTIFY_ESCALATION',
+        recipientId,
+        fromStageId: currentStage.stageId,
+        toStageId: escalationStage.stageId,
+        workflowId: definition.workflowId,
+        elapsedHours
+      });
+    }
+    state.outboxEffects.push(
+      ...buildStageNotifications(
+        definition.workflowId,
+        escalationStage,
+        approverIds,
+        `Escalated from stage '${currentStage.stageId}' after SLA breach`
+      )
+    );
+
+    auditTrail.push({
+      sequence: ++sequence,
+      eventType: 'TICK_SLA',
+      timestamp: event.asOfTimestamp,
+      actorId: null,
+      outcome: 'APPLIED',
+      fromStatus,
+      toStatus: state.status,
+      fromStageId,
+      toStageId: state.currentStageId,
+      details: `Escalated from '${currentStage.stageId}' to '${escalationStage.stageId}' after ${elapsedHours.toFixed(2)}h.`
+    });
+  };
+
+  for (const event of events) {
+    const fromStatus = state.status;
+    const fromStageId = state.currentStageId;
+
+    // Idempotency guard for APPROVE and REJECT events: checked first so
+    // replaying an already-processed key is cleanly skipped even if the
+    // workflow has since transitioned to a terminal state.
+    if (event.type === 'APPROVE' || event.type === 'REJECT') {
+      if (state.processedEventKeys.includes(event.idempotencyKey)) {
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: event.type,
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'SKIPPED_IDEMPOTENT',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: state.currentStageId,
+          details: `Duplicate ${event.type} with idempotencyKey '${event.idempotencyKey}' skipped.`
+        });
+        continue;
+      }
+    }
+
+    // Terminal-state immutability guard.
+    if (isTerminalStatus(state.status, terminalStates)) {
+      recordRejection(
+        event,
+        'TERMINAL_STATE_IMMUTABLE',
+        `Workflow is in terminal state '${state.status}' and cannot accept '${event.type}' events.`
+      );
+      continue;
+    }
+
+    switch (event.type) {
+      case 'SUBMIT': {
+        if (state.status !== 'DRAFT') {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot SUBMIT workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        const firstStage = definition.stages[0];
+        if (!firstStage) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            'Workflow definition must declare at least one stage.'
+          );
+          break;
+        }
+
+        const submitMs = parseTimestampMs(event.timestamp);
+        if (submitMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid SUBMIT timestamp.');
+          break;
+        }
+
+        const { approverIds } = resolveAssignedApprovers(firstStage, delegations, submitMs);
+
+        state.status = 'PENDING';
+        state.submitterId = event.actorId;
+        state.currentStageId = firstStage.stageId;
+        state.stageEnteredAt = event.timestamp;
+        state.assignedApproverIds = approverIds;
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'PENDING',
+          fromStageId: null,
+          toStageId: firstStage.stageId,
+          eventType: 'SUBMIT',
+          actorId: event.actorId,
+          timestamp: event.timestamp,
+          escalated: false
+        });
+
+        state.outboxEffects.push(
+          ...buildStageNotifications(definition.workflowId, firstStage, approverIds)
+        );
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'SUBMIT',
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: state.currentStageId,
+          details: `Submitted by '${event.actorId}' into stage '${firstStage.stageId}'.`
+        });
+        break;
+      }
+
+      case 'APPROVE': {
+        if (state.status !== 'PENDING' || !state.currentStageId) {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot APPROVE workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        if (event.stageId !== state.currentStageId) {
+          recordRejection(
+            event,
+            'STAGE_MISMATCH',
+            `APPROVE targeted stage '${event.stageId}', but workflow is at stage '${state.currentStageId}'.`
+          );
+          break;
+        }
+
+        const currentStageIndex = definition.stages.findIndex(
+          (s) => s.stageId === state.currentStageId
+        );
+        const currentStage = currentStageIndex >= 0 ? definition.stages[currentStageIndex] : undefined;
+        if (!currentStage) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            `Stage '${state.currentStageId}' does not exist in workflow definition.`
+          );
+          break;
+        }
+
+        // Self-approval guard.
+        if (
+          state.submitterId !== null &&
+          event.actorId === state.submitterId &&
+          !currentStage.allowSelfApproval
+        ) {
+          recordRejection(
+            event,
+            'SELF_APPROVAL_FORBIDDEN',
+            `Submitter '${event.actorId}' cannot approve their own request at stage '${currentStage.stageId}'.`
+          );
+          break;
+        }
+
+        const approveMs = parseTimestampMs(event.timestamp);
+        if (approveMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid APPROVE timestamp.');
+          break;
+        }
+
+        // Approver / delegation authorization check.
+        const auth = checkApproverAuthorization(
+          event.actorId,
+          currentStage,
+          delegations,
+          state.activeDelegations,
+          approveMs
+        );
+        if (!auth.authorized) {
+          recordRejection(event, auth.code, auth.message);
+          break;
+        }
+
+        state.processedEventKeys.push(event.idempotencyKey);
+
+        const nextStage = definition.stages[currentStageIndex + 1];
+        if (nextStage) {
+          const { approverIds } = resolveAssignedApprovers(nextStage, delegations, approveMs);
+
+          state.status = 'PENDING';
+          state.currentStageId = nextStage.stageId;
+          state.stageEnteredAt = event.timestamp;
+          state.assignedApproverIds = approverIds;
+
+          state.history.push({
+            fromStatus,
+            toStatus: 'PENDING',
+            fromStageId,
+            toStageId: nextStage.stageId,
+            eventType: 'APPROVE',
+            actorId: event.actorId,
+            timestamp: event.timestamp,
+            ...(event.comment !== undefined ? { reason: event.comment } : {}),
+            escalated: false
+          });
+
+          state.outboxEffects.push(
+            ...buildStageNotifications(definition.workflowId, nextStage, approverIds)
+          );
+
+          auditTrail.push({
+            sequence: ++sequence,
+            eventType: 'APPROVE',
+            timestamp: event.timestamp,
+            actorId: event.actorId,
+            outcome: 'APPLIED',
+            fromStatus,
+            toStatus: state.status,
+            fromStageId,
+            toStageId: state.currentStageId,
+            details: `Stage '${currentStage.stageId}' approved by '${event.actorId}'; advanced to '${nextStage.stageId}'.`
+          });
+        } else {
+          state.status = 'APPROVED';
+          state.currentStageId = null;
+          state.stageEnteredAt = null;
+          state.assignedApproverIds = [];
+
+          state.history.push({
+            fromStatus,
+            toStatus: 'APPROVED',
+            fromStageId,
+            toStageId: null,
+            eventType: 'APPROVE',
+            actorId: event.actorId,
+            timestamp: event.timestamp,
+            ...(event.comment !== undefined ? { reason: event.comment } : {}),
+            escalated: false
+          });
+
+          if (state.submitterId) {
+            state.outboxEffects.push({
+              type: 'NOTIFY_SUBMITTER',
+              recipientId: state.submitterId,
+              status: 'APPROVED',
+              workflowId: definition.workflowId,
+              ...(event.comment !== undefined ? { reason: event.comment } : {})
+            });
+          }
+
+          auditTrail.push({
+            sequence: ++sequence,
+            eventType: 'APPROVE',
+            timestamp: event.timestamp,
+            actorId: event.actorId,
+            outcome: 'APPLIED',
+            fromStatus,
+            toStatus: state.status,
+            fromStageId,
+            toStageId: null,
+            details: `Final stage '${currentStage.stageId}' approved by '${event.actorId}'; workflow APPROVED.`
+          });
+        }
+        break;
+      }
+
+      case 'REJECT': {
+        if (state.status !== 'PENDING' || !state.currentStageId) {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot REJECT workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        if (event.stageId !== state.currentStageId) {
+          recordRejection(
+            event,
+            'STAGE_MISMATCH',
+            `REJECT targeted stage '${event.stageId}', but workflow is at stage '${state.currentStageId}'.`
+          );
+          break;
+        }
+
+        const currentStage = findStage(definition, state.currentStageId);
+        if (!currentStage) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            `Stage '${state.currentStageId}' does not exist in workflow definition.`
+          );
+          break;
+        }
+
+        const rejectMs = parseTimestampMs(event.timestamp);
+        if (rejectMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid REJECT timestamp.');
+          break;
+        }
+
+        const auth = checkApproverAuthorization(
+          event.actorId,
+          currentStage,
+          delegations,
+          state.activeDelegations,
+          rejectMs
+        );
+        if (!auth.authorized) {
+          recordRejection(event, auth.code, auth.message);
+          break;
+        }
+
+        state.processedEventKeys.push(event.idempotencyKey);
+        state.status = 'REJECTED';
+        state.currentStageId = null;
+        state.stageEnteredAt = null;
+        state.assignedApproverIds = [];
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'REJECTED',
+          fromStageId,
+          toStageId: null,
+          eventType: 'REJECT',
+          actorId: event.actorId,
+          timestamp: event.timestamp,
+          reason: event.reason,
+          escalated: false
+        });
+
+        if (state.submitterId) {
+          state.outboxEffects.push({
+            type: 'NOTIFY_SUBMITTER',
+            recipientId: state.submitterId,
+            status: 'REJECTED',
+            workflowId: definition.workflowId,
+            reason: event.reason
+          });
+        }
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'REJECT',
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: null,
+          details: `Stage '${currentStage.stageId}' rejected by '${event.actorId}': ${event.reason}`
+        });
+        break;
+      }
+
+      case 'DELEGATE': {
+        if (state.status !== 'PENDING' || !state.currentStageId) {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot DELEGATE workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        if (event.stageId !== state.currentStageId) {
+          recordRejection(
+            event,
+            'STAGE_MISMATCH',
+            `DELEGATE targeted stage '${event.stageId}', but workflow is at stage '${state.currentStageId}'.`
+          );
+          break;
+        }
+
+        const currentStage = findStage(definition, state.currentStageId);
+        if (!currentStage) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            `Stage '${state.currentStageId}' does not exist in workflow definition.`
+          );
+          break;
+        }
+
+        if (!currentStage.allowDelegation) {
+          recordRejection(
+            event,
+            'DELEGATION_NOT_ALLOWED',
+            `Stage '${currentStage.stageId}' does not permit delegation.`
+          );
+          break;
+        }
+
+        const tsMs = parseTimestampMs(event.timestamp);
+        const expiresMs = parseTimestampMs(event.expiresAt);
+        if (tsMs === null || expiresMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid DELEGATE timestamp or expiresAt.');
+          break;
+        }
+
+        if (expiresMs <= tsMs) {
+          recordRejection(
+            event,
+            'DELEGATION_EXPIRED',
+            'Delegation expiresAt must be strictly after timestamp.'
+          );
+          break;
+        }
+
+        const auth = checkApproverAuthorization(
+          event.fromActorId,
+          currentStage,
+          delegations,
+          state.activeDelegations,
+          tsMs
+        );
+        if (!auth.authorized) {
+          recordRejection(event, auth.code, auth.message);
+          break;
+        }
+
+        state.activeDelegations.push({
+          fromActorId: event.fromActorId,
+          toActorId: event.toActorId,
+          stageId: event.stageId,
+          createdAt: event.timestamp,
+          expiresAt: event.expiresAt
+        });
+
+        if (!state.assignedApproverIds.includes(event.toActorId)) {
+          state.assignedApproverIds.push(event.toActorId);
+        }
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'PENDING',
+          fromStageId,
+          toStageId: state.currentStageId,
+          eventType: 'DELEGATE',
+          actorId: event.fromActorId,
+          timestamp: event.timestamp,
+          reason: `Delegated to '${event.toActorId}' until ${event.expiresAt}`,
+          escalated: false
+        });
+
+        state.outboxEffects.push({
+          type: 'NOTIFY_DELEGATE',
+          recipientId: event.toActorId,
+          fromActorId: event.fromActorId,
+          stageId: event.stageId,
+          workflowId: definition.workflowId,
+          expiresAt: event.expiresAt
+        });
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'DELEGATE',
+          timestamp: event.timestamp,
+          actorId: event.fromActorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: state.currentStageId,
+          details: `Delegated stage '${event.stageId}' from '${event.fromActorId}' to '${event.toActorId}'.`
+        });
+        break;
+      }
+
+      case 'CANCEL': {
+        if (state.status !== 'DRAFT' && state.status !== 'PENDING') {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot CANCEL workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        state.status = 'CANCELLED';
+        state.currentStageId = null;
+        state.stageEnteredAt = null;
+        state.assignedApproverIds = [];
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'CANCELLED',
+          fromStageId,
+          toStageId: null,
+          eventType: 'CANCEL',
+          actorId: event.actorId,
+          timestamp: event.timestamp,
+          ...(event.reason !== undefined ? { reason: event.reason } : {}),
+          escalated: false
+        });
+
+        if (state.submitterId) {
+          state.outboxEffects.push({
+            type: 'NOTIFY_SUBMITTER',
+            recipientId: state.submitterId,
+            status: 'CANCELLED',
+            workflowId: definition.workflowId,
+            ...(event.reason !== undefined ? { reason: event.reason } : {})
+          });
+        }
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'CANCEL',
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: null,
+          details: `Workflow cancelled by '${event.actorId}'.`
+        });
+        break;
+      }
+
+      case 'TICK_SLA': {
+        applySlaTick(event);
+        break;
+      }
+    }
+  }
+
+  // If a top-level `asOfTimestamp` is provided and the workflow is still PENDING,
+  // perform a deterministic SLA check at that timestamp.
+  if (asOfTimestamp !== undefined && state.status === 'PENDING') {
+    applySlaTick({ type: 'TICK_SLA', asOfTimestamp });
+  }
+
+  state.snapshotId = computeSnapshotId({
+    definition,
+    initialState: initialState ?? null,
+    events,
+    delegations,
+    asOfTimestamp: asOfTimestamp ?? null
+  });
+
+  return {
+    state,
+    rejectedEvents,
+    auditTrail
+  };
+}
