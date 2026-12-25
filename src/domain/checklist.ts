@@ -125,6 +125,14 @@ function getIdempotencyKey(event: ChecklistEvent): string | null {
   return 'idempotencyKey' in source ? source.idempotencyKey : null;
 }
 
+/** Who has to act on an approval now: its approvers, or the submitter if it was sent back. */
+function waitingOn(approval: WorkflowState): string[] {
+  if (approval.status === 'CHANGES_REQUESTED') {
+    return approval.submitterId === null ? [] : [approval.submitterId];
+  }
+  return [...approval.assignedApproverIds];
+}
+
 /**
  * Pure, zero-I/O deterministic evaluator for onboarding checklists. Tasks run in parallel
  * unless `dependsOn` orders them, and a task can hand off to an approval workflow.
@@ -491,8 +499,8 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
       }
       const current = taskState.approvals.at(-1);
       if (taskState.status === 'AWAITING_APPROVAL' && current) {
-        // Approvers were asked to act, so they need to hear that they no longer have to.
-        for (const approverId of current.assignedApproverIds) recipients.add(approverId);
+        // These people were asked to act, so they need to hear that they no longer have to.
+        for (const actorId of waitingOn(current)) recipients.add(actorId);
         const { approval } = runApproval(
           task,
           current,
@@ -652,7 +660,8 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
     if (!active || isSettled(taskState.status)) {
       taskState.assigneeIds = [];
     } else if (taskState.status === 'AWAITING_APPROVAL') {
-      taskState.assigneeIds = [...(taskState.approvals.at(-1)?.assignedApproverIds ?? [])];
+      const approval = taskState.approvals.at(-1);
+      taskState.assigneeIds = approval ? waitingOn(approval) : [];
     } else {
       taskState.assigneeIds = [...new Set(resolveOwners(task))];
     }

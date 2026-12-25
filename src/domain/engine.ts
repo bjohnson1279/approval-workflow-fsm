@@ -7,6 +7,7 @@ import {
   type ActiveStageDelegation,
   type ApproveEvent,
   type AuditEntry,
+  type ChangeSettings,
   type DelegationRule,
   type EvaluateWorkflowInput,
   type EvaluateWorkflowResult,
@@ -14,9 +15,12 @@ import {
   type RejectEvent,
   type RejectedEvent,
   type RejectionCode,
+  type RequestData,
   type RoleAssignments,
+  type ResubmitEvent,
   type StageDefinition,
   type StageVote,
+  type SubmitEvent,
   type TerminalStatus,
   type TransitionEntry,
   type VotingSettings,
@@ -86,6 +90,8 @@ function getEventActorId(event: WorkflowEvent): string | null {
     case 'SUBMIT':
     case 'APPROVE':
     case 'REJECT':
+    case 'REQUEST_CHANGES':
+    case 'RESUBMIT':
     case 'CANCEL':
       return event.actorId;
     case 'DELEGATE':
@@ -121,6 +127,17 @@ function resolveVoting(
   };
 }
 
+function resolveChanges(
+  definition: WorkflowDefinition,
+  stage: StageDefinition | undefined
+): Required<ChangeSettings> {
+  const defaults = definition.changeDefaults;
+  return {
+    allowed: stage?.changes?.allowed ?? defaults?.allowed ?? true,
+    onResubmit: stage?.changes?.onResubmit ?? defaults?.onResubmit ?? 'RESTART'
+  };
+}
+
 /** The stage's own approvers whose votes can count, which may leave out the submitter. */
 function resolveEligibleApprovers(
   definition: WorkflowDefinition,
@@ -138,14 +155,14 @@ function resolveEligibleApprovers(
 }
 
 /**
- * Derives the stages already satisfied, given that `approvedStageId` is being approved now.
+ * Derives the stages already satisfied. Pass `approvedStageId` when that stage is being approved now.
  * An approval made after an escalation satisfies both the stage that approved and the stage
  * the escalation started from. Stages that were jumped over, or that only stood in and then
  * timed out themselves, still need their own approval.
  */
 function resolveCompletedStages(
   history: readonly TransitionEntry[],
-  approvedStageId: string
+  approvedStageId?: string
 ): Set<string> {
   const completed = new Set<string>();
   let escalationOrigin: string | null = null;
@@ -157,7 +174,10 @@ function resolveCompletedStages(
   };
 
   for (const entry of history) {
-    if (entry.escalated) {
+    if (entry.eventType === 'RESUBMIT') {
+      escalationOrigin = null;
+      if (entry.restarted) completed.clear();
+    } else if (entry.escalated) {
       escalationOrigin ??= entry.fromStageId;
     } else if (
       entry.eventType === 'APPROVE' &&
@@ -168,7 +188,7 @@ function resolveCompletedStages(
       complete(entry.fromStageId);
     }
   }
-  complete(approvedStageId);
+  if (approvedStageId !== undefined) complete(approvedStageId);
 
   return completed;
 }
@@ -371,6 +391,95 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       toStageId: state.currentStageId,
       details: `${code}: ${message}`
     });
+  };
+
+  /** Whether this is the submitter, on a stage that doesn't let them decide their own request. */
+  const isBarredSubmitter = (actorId: string, stage: StageDefinition): boolean =>
+    state.submitterId !== null &&
+    actorId === state.submitterId &&
+    !stage.allowSelfApproval &&
+    // Only `submitterInAll: INCLUDED` makes a barred submitter eligible.
+    !resolveEligibleApprovers(definition, stage, roleAssignments, state.submitterId).includes(
+      actorId
+    );
+
+  const findNextStage = (
+    completed: ReadonlySet<string>,
+    skippedStageIds: readonly string[]
+  ): StageDefinition | undefined =>
+    definition.stages.find(
+      (s) => !completed.has(s.stageId) && !skippedStageIds.includes(s.stageId)
+    );
+
+  /**
+   * Checks the definition and data behind a SUBMIT or RESUBMIT. Returns the stages that the
+   * request doesn't need, or null after recording why it was refused.
+   */
+  const checkSubmission = (
+    event: SubmitEvent | ResubmitEvent,
+    data: RequestData
+  ): string[] | null => {
+    if (definition.stages.length === 0) {
+      recordRejection(
+        event,
+        'INVALID_WORKFLOW_DEFINITION',
+        'Workflow definition must declare at least one stage.'
+      );
+      return null;
+    }
+
+    if (new Set(definition.stages.map((s) => s.stageId)).size !== definition.stages.length) {
+      recordRejection(
+        event,
+        'INVALID_WORKFLOW_DEFINITION',
+        'Workflow definition must not repeat a stageId.'
+      );
+      return null;
+    }
+
+    const ruleError = findRuleError(definition);
+    if (ruleError !== null) {
+      recordRejection(event, 'INVALID_WORKFLOW_DEFINITION', ruleError);
+      return null;
+    }
+    const dataError = findDataError(definition, data);
+    if (dataError !== null) {
+      recordRejection(event, 'INVALID_REQUEST_DATA', dataError);
+      return null;
+    }
+
+    const skippedStageIds = definition.stages
+      .filter((s) => !stageApplies(s.when, data))
+      .map((s) => s.stageId);
+    if (!findNextStage(new Set(), skippedStageIds)) {
+      // Approving with nobody asked is more likely a gap in the rules than the intent.
+      recordRejection(
+        event,
+        'NO_APPLICABLE_STAGE',
+        'No stage applies to this request, so nobody would approve it.'
+      );
+      return null;
+    }
+
+    const unreachable = definition.stages.find((s) => {
+      if (s.requiredApprovals === undefined || s.requiredApprovals === 1) return false;
+      // Role membership can change later, but a fixed list that is too short never works.
+      if (!s.approverIds || s.approverIds.length === 0) return false;
+      const minimum = s.requiredApprovals === 'ALL' ? 1 : s.requiredApprovals;
+      return (
+        resolveEligibleApprovers(definition, s, roleAssignments, event.actorId).length < minimum
+      );
+    });
+    if (unreachable) {
+      recordRejection(
+        event,
+        'INVALID_WORKFLOW_DEFINITION',
+        `Stage '${unreachable.stageId}' lists too few approvers who can approve a request from '${event.actorId}'.`
+      );
+      return null;
+    }
+
+    return skippedStageIds;
   };
 
   const withoutVoters = (stageId: string, approverIds: string[]): string[] => {
@@ -637,10 +746,10 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     const fromStatus = state.status;
     const fromStageId = state.currentStageId;
 
-    // Idempotency guard for APPROVE and REJECT events: checked first so
+    // Idempotency guard for events that carry a key: checked first so
     // replaying an already-processed key is cleanly skipped even if the
     // workflow has since transitioned to a terminal state.
-    if (event.type === 'APPROVE' || event.type === 'REJECT') {
+    if ('idempotencyKey' in event) {
       if (state.processedEventKeys.includes(event.idempotencyKey)) {
         auditTrail.push({
           sequence: ++sequence,
@@ -699,67 +808,11 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
-        if (definition.stages.length === 0) {
-          recordRejection(
-            event,
-            'INVALID_WORKFLOW_DEFINITION',
-            'Workflow definition must declare at least one stage.'
-          );
-          break;
-        }
-
-        if (new Set(definition.stages.map((s) => s.stageId)).size !== definition.stages.length) {
-          recordRejection(
-            event,
-            'INVALID_WORKFLOW_DEFINITION',
-            'Workflow definition must not repeat a stageId.'
-          );
-          break;
-        }
-
-        const ruleError = findRuleError(definition);
-        if (ruleError !== null) {
-          recordRejection(event, 'INVALID_WORKFLOW_DEFINITION', ruleError);
-          break;
-        }
         const data = event.data ?? {};
-        const dataError = findDataError(definition, data);
-        if (dataError !== null) {
-          recordRejection(event, 'INVALID_REQUEST_DATA', dataError);
-          break;
-        }
-
-        const skippedStageIds = definition.stages
-          .filter((s) => !stageApplies(s.when, data))
-          .map((s) => s.stageId);
-        const firstStage = definition.stages.find((s) => !skippedStageIds.includes(s.stageId));
-        if (!firstStage) {
-          // Approving with nobody asked is more likely a gap in the rules than the intent.
-          recordRejection(
-            event,
-            'NO_APPLICABLE_STAGE',
-            'No stage applies to this request, so nobody would approve it.'
-          );
-          break;
-        }
-
-        const unreachable = definition.stages.find((s) => {
-          if (s.requiredApprovals === undefined || s.requiredApprovals === 1) return false;
-          // Role membership can change later, but a fixed list that is too short never works.
-          if (!s.approverIds || s.approverIds.length === 0) return false;
-          const minimum = s.requiredApprovals === 'ALL' ? 1 : s.requiredApprovals;
-          return (
-            resolveEligibleApprovers(definition, s, roleAssignments, event.actorId).length < minimum
-          );
-        });
-        if (unreachable) {
-          recordRejection(
-            event,
-            'INVALID_WORKFLOW_DEFINITION',
-            `Stage '${unreachable.stageId}' lists too few approvers who can approve a request from '${event.actorId}'.`
-          );
-          break;
-        }
+        const skippedStageIds = checkSubmission(event, data);
+        if (skippedStageIds === null) break;
+        const firstStage = findNextStage(new Set(), skippedStageIds);
+        if (!firstStage) break;
 
         const submitMs = parseTimestampMs(event.timestamp);
         if (submitMs === null) {
@@ -845,19 +898,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
-        // Self-approval guard.
-        if (
-          state.submitterId !== null &&
-          event.actorId === state.submitterId &&
-          !currentStage.allowSelfApproval &&
-          // Only `submitterInAll: INCLUDED` makes a barred submitter eligible.
-          !resolveEligibleApprovers(
-            definition,
-            currentStage,
-            roleAssignments,
-            state.submitterId
-          ).includes(event.actorId)
-        ) {
+        if (isBarredSubmitter(event.actorId, currentStage)) {
           recordRejection(
             event,
             'SELF_APPROVAL_FORBIDDEN',
@@ -891,9 +932,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         state.processedEventKeys.push(event.idempotencyKey);
 
         const completedStages = resolveCompletedStages(state.history, currentStage.stageId);
-        const nextStage = definition.stages.find(
-          (s) => !completedStages.has(s.stageId) && !state.skippedStageIds?.includes(s.stageId)
-        );
+        const nextStage = findNextStage(completedStages, state.skippedStageIds ?? []);
         if (nextStage) {
           const { approverIds: resolved } = resolveAssignedApprovers(
             nextStage,
@@ -1078,6 +1117,216 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         break;
       }
 
+      case 'REQUEST_CHANGES': {
+        if (state.status !== 'PENDING' || !state.currentStageId) {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot request changes to a workflow with status '${state.status}'.`
+          );
+          break;
+        }
+
+        if (event.stageId !== state.currentStageId) {
+          recordRejection(
+            event,
+            'STAGE_MISMATCH',
+            `REQUEST_CHANGES targeted stage '${event.stageId}', but workflow is at stage '${state.currentStageId}'.`
+          );
+          break;
+        }
+
+        const currentStage = findStage(definition, state.currentStageId);
+        if (!currentStage) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            `Stage '${state.currentStageId}' does not exist in workflow definition.`
+          );
+          break;
+        }
+
+        if (isBarredSubmitter(event.actorId, currentStage)) {
+          recordRejection(
+            event,
+            'SELF_APPROVAL_FORBIDDEN',
+            `Submitter '${event.actorId}' cannot send back their own request at stage '${currentStage.stageId}'.`
+          );
+          break;
+        }
+
+        const changesMs = parseTimestampMs(event.timestamp);
+        if (changesMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid REQUEST_CHANGES timestamp.');
+          break;
+        }
+
+        const auth = checkApproverAuthorization(
+          event.actorId,
+          currentStage,
+          delegations,
+          roleAssignments,
+          state.activeDelegations,
+          changesMs
+        );
+        if (!auth.authorized) {
+          recordRejection(event, auth.code, auth.message);
+          break;
+        }
+
+        if (!resolveChanges(definition, currentStage).allowed) {
+          recordRejection(
+            event,
+            'CHANGES_NOT_ALLOWED',
+            `Stage '${currentStage.stageId}' cannot send requests back for changes.`
+          );
+          break;
+        }
+
+        state.processedEventKeys.push(event.idempotencyKey);
+        state.status = 'CHANGES_REQUESTED';
+        // With no current stage, SLA checks are skipped while the submitter has the request.
+        state.currentStageId = null;
+        state.stageEnteredAt = null;
+        state.assignedApproverIds = [];
+        // Votes were cast on a version of the request that is about to change.
+        state.stageVotes = [];
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'CHANGES_REQUESTED',
+          fromStageId,
+          toStageId: null,
+          eventType: 'REQUEST_CHANGES',
+          actorId: event.actorId,
+          timestamp: event.timestamp,
+          reason: event.reason,
+          escalated: false
+        });
+
+        if (state.submitterId) {
+          state.outboxEffects.push({
+            type: 'NOTIFY_CHANGES_REQUESTED',
+            recipientId: state.submitterId,
+            stageId: currentStage.stageId,
+            workflowId: definition.workflowId,
+            reason: event.reason
+          });
+        }
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'REQUEST_CHANGES',
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId,
+          toStageId: null,
+          details: `Stage '${currentStage.stageId}' sent the request back for changes: ${event.reason}`
+        });
+        break;
+      }
+
+      case 'RESUBMIT': {
+        if (state.status !== 'CHANGES_REQUESTED') {
+          recordRejection(
+            event,
+            'INVALID_TRANSITION',
+            `Cannot RESUBMIT workflow from status '${state.status}'.`
+          );
+          break;
+        }
+
+        if (event.actorId !== state.submitterId) {
+          recordRejection(
+            event,
+            'NOT_SUBMITTER',
+            `Only the submitter can resubmit this request, not '${event.actorId}'.`
+          );
+          break;
+        }
+
+        const resubmitMs = parseTimestampMs(event.timestamp);
+        if (resubmitMs === null) {
+          recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid RESUBMIT timestamp.');
+          break;
+        }
+
+        const previousData = state.requestData ?? {};
+        const data = event.data ?? previousData;
+        const skippedStageIds = checkSubmission(event, data);
+        if (skippedStageIds === null) break;
+
+        const sentBackBy = state.history.findLast((h) => h.eventType === 'REQUEST_CHANGES');
+        const { onResubmit } = resolveChanges(
+          definition,
+          findStage(definition, sentBackBy?.fromStageId ?? null)
+        );
+        const resumeStage =
+          onResubmit === 'RESUME'
+            ? findNextStage(resolveCompletedStages(state.history), skippedStageIds)
+            : undefined;
+        const restarted = resumeStage === undefined;
+        const nextStage = resumeStage ?? findNextStage(new Set(), skippedStageIds);
+        if (!nextStage) break;
+
+        const { approverIds } = resolveAssignedApprovers(
+          nextStage,
+          delegations,
+          roleAssignments,
+          resubmitMs
+        );
+
+        state.processedEventKeys.push(event.idempotencyKey);
+        state.status = 'PENDING';
+        state.requestData = { ...data };
+        state.skippedStageIds = skippedStageIds;
+        state.currentStageId = nextStage.stageId;
+        state.stageEnteredAt = event.timestamp;
+        state.assignedApproverIds = approverIds;
+
+        state.history.push({
+          fromStatus,
+          toStatus: 'PENDING',
+          fromStageId: null,
+          toStageId: nextStage.stageId,
+          eventType: 'RESUBMIT',
+          actorId: event.actorId,
+          timestamp: event.timestamp,
+          ...(event.comment !== undefined ? { reason: event.comment } : {}),
+          escalated: false,
+          restarted,
+          ...(event.data !== undefined ? { previousData } : {})
+        });
+
+        state.outboxEffects.push(
+          ...buildStageNotifications(
+            definition.workflowId,
+            nextStage,
+            approverIds,
+            event.comment ?? 'Resubmitted after changes'
+          )
+        );
+
+        auditTrail.push({
+          sequence: ++sequence,
+          eventType: 'RESUBMIT',
+          timestamp: event.timestamp,
+          actorId: event.actorId,
+          outcome: 'APPLIED',
+          fromStatus,
+          toStatus: state.status,
+          fromStageId: null,
+          toStageId: nextStage.stageId,
+          details:
+            `Resubmitted by '${event.actorId}' into stage '${nextStage.stageId}'` +
+            (restarted ? '; every approval is needed again.' : '; finished stages stay approved.')
+        });
+        break;
+      }
+
       case 'DELEGATE': {
         if (state.status !== 'PENDING' || !state.currentStageId) {
           recordRejection(
@@ -1194,7 +1443,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       }
 
       case 'CANCEL': {
-        if (state.status !== 'DRAFT' && state.status !== 'PENDING') {
+        if (isTerminalStatus(state.status, DEFAULT_TERMINAL_STATES)) {
           recordRejection(
             event,
             'INVALID_TRANSITION',

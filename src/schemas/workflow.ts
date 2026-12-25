@@ -7,6 +7,7 @@ export const TerminalStatusSchema = z.enum(['APPROVED', 'REJECTED', 'CANCELLED']
 export const WorkflowStatusSchema = z.enum([
   'DRAFT',
   'PENDING',
+  'CHANGES_REQUESTED',
   'APPROVED',
   'REJECTED',
   'CANCELLED'
@@ -46,6 +47,13 @@ export const VotingSettingsSchema = z
   })
   .strict();
 
+export const ChangeSettingsSchema = z
+  .object({
+    allowed: z.boolean().optional(),
+    onResubmit: z.enum(['RESTART', 'RESUME']).optional()
+  })
+  .strict();
+
 export const StageDefinitionSchema = z
   .object({
     stageId: z.string().min(1),
@@ -58,7 +66,8 @@ export const StageDefinitionSchema = z
     allowSelfApproval: z.boolean().optional(),
     when: StageConditionSchema.optional(),
     requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional(),
-    voting: VotingSettingsSchema.optional()
+    voting: VotingSettingsSchema.optional(),
+    changes: ChangeSettingsSchema.optional()
   })
   .strict();
 
@@ -69,6 +78,7 @@ export const WorkflowDefinitionSchema = z
     stages: z.array(StageDefinitionSchema).min(1),
     fields: z.array(FieldDefinitionSchema).optional(),
     votingDefaults: VotingSettingsSchema.optional(),
+    changeDefaults: ChangeSettingsSchema.optional(),
     terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
     cancellerRoles: z.array(z.string().min(1)).optional()
   })
@@ -105,6 +115,28 @@ export const RejectEventSchema = z
   })
   .strict();
 
+export const RequestChangesEventSchema = z
+  .object({
+    type: z.literal('REQUEST_CHANGES'),
+    actorId: z.string().min(1),
+    stageId: z.string().min(1),
+    timestamp: isoTimestampSchema,
+    idempotencyKey: z.string().min(1),
+    reason: z.string().min(1)
+  })
+  .strict();
+
+export const ResubmitEventSchema = z
+  .object({
+    type: z.literal('RESUBMIT'),
+    actorId: z.string().min(1),
+    timestamp: isoTimestampSchema,
+    idempotencyKey: z.string().min(1),
+    data: RequestDataSchema.optional(),
+    comment: z.string().optional()
+  })
+  .strict();
+
 export const DelegateEventSchema = z
   .object({
     type: z.literal('DELEGATE'),
@@ -136,6 +168,8 @@ export const WorkflowEventSchema = z.discriminatedUnion('type', [
   SubmitEventSchema,
   ApproveEventSchema,
   RejectEventSchema,
+  RequestChangesEventSchema,
+  ResubmitEventSchema,
   DelegateEventSchema,
   CancelEventSchema,
   TickSlaEventSchema
@@ -160,17 +194,30 @@ export const ActiveStageDelegationSchema = z
   })
   .strict();
 
+export const WorkflowEventTypeSchema = z.enum([
+  'SUBMIT',
+  'APPROVE',
+  'REJECT',
+  'REQUEST_CHANGES',
+  'RESUBMIT',
+  'DELEGATE',
+  'CANCEL',
+  'TICK_SLA'
+]);
+
 export const TransitionEntrySchema = z
   .object({
     fromStatus: WorkflowStatusSchema,
     toStatus: WorkflowStatusSchema,
     fromStageId: z.string().nullable(),
     toStageId: z.string().nullable(),
-    eventType: z.enum(['SUBMIT', 'APPROVE', 'REJECT', 'DELEGATE', 'CANCEL', 'TICK_SLA']),
+    eventType: WorkflowEventTypeSchema,
     actorId: z.string().nullable(),
     timestamp: z.string(),
     reason: z.string().optional(),
-    escalated: z.boolean()
+    escalated: z.boolean(),
+    restarted: z.boolean().optional(),
+    previousData: RequestDataSchema.optional()
   })
   .strict();
 
@@ -191,6 +238,15 @@ export const OutboxEffectSchema = z.discriminatedUnion('type', [
       status: TerminalStatusSchema,
       workflowId: z.string(),
       reason: z.string().optional()
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('NOTIFY_CHANGES_REQUESTED'),
+      recipientId: z.string(),
+      stageId: z.string(),
+      workflowId: z.string(),
+      reason: z.string()
     })
     .strict(),
   z
@@ -274,7 +330,9 @@ export const REJECTION_CODES = [
   'INVALID_TIMESTAMP',
   'INVALID_REQUEST_DATA',
   'NO_APPLICABLE_STAGE',
-  'ALREADY_DECIDED'
+  'ALREADY_DECIDED',
+  'CHANGES_NOT_ALLOWED',
+  'NOT_SUBMITTER'
 ] as const;
 
 export const RejectedEventSchema = z
@@ -290,7 +348,7 @@ export const AuditOutcomeSchema = z.enum(['APPLIED', 'SKIPPED_IDEMPOTENT', 'REJE
 export const AuditEntrySchema = z
   .object({
     sequence: z.number().int().positive(),
-    eventType: z.enum(['SUBMIT', 'APPROVE', 'REJECT', 'DELEGATE', 'CANCEL', 'TICK_SLA']),
+    eventType: WorkflowEventTypeSchema,
     timestamp: z.string(),
     actorId: z.string().nullable(),
     outcome: AuditOutcomeSchema,

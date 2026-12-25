@@ -25,6 +25,9 @@ stateDiagram-v2
     PENDING --> APPROVED : APPROVE (final stage)
     PENDING --> REJECTED : REJECT
     PENDING --> CANCELLED : CANCEL
+    PENDING --> CHANGES_REQUESTED : REQUEST_CHANGES
+    CHANGES_REQUESTED --> PENDING : RESUBMIT
+    CHANGES_REQUESTED --> CANCELLED : CANCEL
 
     APPROVED --> [*]
     REJECTED --> [*]
@@ -212,6 +215,32 @@ This example leaves out the other required fields.
 - A stage with `allowSelfApproval` uses `INCLUDED` unless you set `submitterInAll`, and there the submitter can be the only approver.
 - With `COUNTED`, each person votes once and can't change their vote. Rejections that don't settle the stage are saved in `state.history` with their reasons.
 
+### Sending a Request Back for Changes
+
+An approver of the current stage can send a request back instead of rejecting it. The submitter then fixes it and resubmits:
+
+```json
+[
+  { "type": "REQUEST_CHANGES", "actorId": "mgr", "stageId": "manager", "reason": "Wrong dates", "timestamp": "2026-06-02T09:00:00Z", "idempotencyKey": "c1" },
+  { "type": "RESUBMIT", "actorId": "emp", "data": { "days": 3 }, "comment": "Dates fixed", "timestamp": "2026-06-02T10:00:00Z", "idempotencyKey": "r1" }
+]
+```
+
+- The status is `CHANGES_REQUESTED` while the submitter has the request. No SLA runs during that time, and the next stage starts a full one.
+- One approver is enough to send a request back, even when the stage needs several approvals. That stage's votes are cleared.
+- Only the submitter can resubmit. They, or a canceller role, can also cancel.
+- `data` replaces all of the request data, so send every field. Leave it out to keep the data as it was. The rules in `when` run again either way.
+- `state.history` keeps the reason, the submitter's comment and the replaced data (`previousData`).
+
+Set `changeDefaults` on the definition, or `changes` on a stage, which wins. The stage that sent the request back decides.
+
+| Setting | Default | Alternative |
+| --- | --- | --- |
+| `allowed` | `true` | `false`: approvers of the stage can only approve or reject |
+| `onResubmit` | `RESTART`: every approval is needed again | `RESUME`: finished stages stay approved, and the request continues from the first stage that still needs approval |
+
+With `RESUME`, the submitter can change data that an earlier stage already approved, and that stage isn't asked again. If no stage would be left to review the changes, the request restarts instead of being approved.
+
 ## Request Data and Rules
 
 Declare what a request may carry in the definition's `fields`, then give a stage a `when` rule so that it applies only to some requests. Here, raises over 10% also need the VP:
@@ -317,7 +346,7 @@ The engine checks the type of each value, not whether it's true. Have your serve
 | `COMPLETE_TASK` | The task's owner | Finishes the task, or submits its `approval` workflow if it has one |
 | `SKIP_TASK` | A manager, or the owner if `required` is `false` | Settles the task without doing it. Tasks that depend on it can proceed. |
 | `BLOCK_TASK`, `UNBLOCK_TASK` | The owner or a manager | Pauses or resumes a task, with a reason |
-| `TASK_APPROVAL` | The approver | Passes an `APPROVE`, `REJECT` or `DELEGATE` event to the task's approval |
+| `TASK_APPROVAL` | The approver, or the submitter for `RESUBMIT` | Passes an `APPROVE`, `REJECT`, `REQUEST_CHANGES`, `RESUBMIT` or `DELEGATE` event to the task's approval |
 | `CHANGE_START_DATE` | Whoever started it, or a manager | Moves the due dates of unfinished tasks |
 | `CANCEL` | Whoever started it, or a manager | Stops the checklist and any running approvals |
 | `TICK` | Your scheduler | Reports overdue tasks and escalates late approvals |
@@ -326,7 +355,7 @@ A manager is a member of one of the definition's `managerRoles`.
 
 - **Completion:** The checklist is `COMPLETED` once every required task is done or skipped. Optional tasks can still be finished afterwards.
 - **Due dates:** `dueOffsetDays` counts calendar days, including weekends. A task is overdue the day after its due date, judged by the date written in the tick's own UTC offset, so send ticks in the office's local time.
-- **Approvals:** A rejected task reopens for its owner. Every attempt stays in the task's `approvals`. The [approval rules](#approval-rules) above still apply, including no self-approval.
+- **Approvals:** A rejected task reopens for its owner. Every attempt stays in the task's `approvals`. If the approval is sent back for changes, the task waits on whoever completed it. The [approval rules](#approval-rules) above still apply, including no self-approval.
 - **Documents:** Send a `reference` to the stored file, not its contents. The engine checks who is listed in `signedBy`. It doesn't verify the signature itself.
 - **Changing tasks:** A checklist that has started must keep the same set of task ids. Otherwise every event is rejected.
 - **Roles:** Send `roleAssignments` on every call. If a role has no members when its task opens, nobody is notified.

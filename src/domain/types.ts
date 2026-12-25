@@ -1,6 +1,7 @@
 export type TerminalStatus = 'APPROVED' | 'REJECTED' | 'CANCELLED';
 
-export type WorkflowStatus = 'DRAFT' | 'PENDING' | TerminalStatus;
+/** CHANGES_REQUESTED: sent back to the submitter, who can resubmit or cancel. */
+export type WorkflowStatus = 'DRAFT' | 'PENDING' | 'CHANGES_REQUESTED' | TerminalStatus;
 
 export const DEFAULT_TERMINAL_STATES: readonly TerminalStatus[] = [
   'APPROVED',
@@ -52,6 +53,17 @@ export interface VotingSettings {
   onEscalation?: 'DROP_VOTES' | 'KEEP_VOTES';
 }
 
+export interface ChangeSettings {
+  /** Whether approvers can send a request back for changes. Defaults to true. */
+  allowed?: boolean;
+  /**
+   * RESTART (default): a resubmitted request needs every approval again. RESUME: finished stages
+   * stay approved, even if the data changed, and the request continues from the first stage that
+   * still needs approval. It restarts anyway if no stage would be left to review the changes.
+   */
+  onResubmit?: 'RESTART' | 'RESUME';
+}
+
 export interface StageDefinition {
   stageId: string;
   name?: string;
@@ -67,6 +79,8 @@ export interface StageDefinition {
   requiredApprovals?: number | 'ALL';
   /** Overrides the definition's `votingDefaults` for this stage. */
   voting?: VotingSettings;
+  /** Overrides the definition's `changeDefaults` for requests this stage sends back. */
+  changes?: ChangeSettings;
 }
 
 export interface WorkflowDefinition {
@@ -77,6 +91,8 @@ export interface WorkflowDefinition {
   fields?: readonly FieldDefinition[];
   /** Voting settings for every stage that doesn't set its own. */
   votingDefaults?: VotingSettings;
+  /** Settings for sending requests back, for every stage that doesn't set its own. */
+  changeDefaults?: ChangeSettings;
   terminalStates?: readonly TerminalStatus[];
   /** Roles that may cancel a submitted request, in addition to its submitter. */
   cancellerRoles?: readonly string[];
@@ -107,6 +123,25 @@ export interface RejectEvent {
   reason: string;
 }
 
+export interface RequestChangesEvent {
+  type: 'REQUEST_CHANGES';
+  actorId: string;
+  stageId: string;
+  timestamp: string;
+  idempotencyKey: string;
+  reason: string;
+}
+
+export interface ResubmitEvent {
+  type: 'RESUBMIT';
+  actorId: string;
+  timestamp: string;
+  idempotencyKey: string;
+  /** Replaces all of the request data. Leave it out to keep the data as it was. */
+  data?: RequestData;
+  comment?: string;
+}
+
 export interface DelegateEvent {
   type: 'DELEGATE';
   fromActorId: string;
@@ -132,6 +167,8 @@ export type WorkflowEvent =
   | SubmitEvent
   | ApproveEvent
   | RejectEvent
+  | RequestChangesEvent
+  | ResubmitEvent
   | DelegateEvent
   | CancelEvent
   | TickSlaEvent;
@@ -173,6 +210,10 @@ export interface TransitionEntry {
   timestamp: string;
   reason?: string;
   escalated: boolean;
+  /** Set on RESUBMIT when earlier approvals no longer count. */
+  restarted?: boolean;
+  /** Set on RESUBMIT when it replaced the request data, so the old values stay on record. */
+  previousData?: RequestData;
 }
 
 export interface NotifyApproverEffect {
@@ -189,6 +230,14 @@ export interface NotifySubmitterEffect {
   status: TerminalStatus;
   workflowId: string;
   reason?: string;
+}
+
+export interface NotifyChangesRequestedEffect {
+  type: 'NOTIFY_CHANGES_REQUESTED';
+  recipientId: string;
+  stageId: string;
+  workflowId: string;
+  reason: string;
 }
 
 export interface NotifyDelegateEffect {
@@ -212,6 +261,7 @@ export interface NotifyEscalationEffect {
 export type OutboxEffect =
   | NotifyApproverEffect
   | NotifySubmitterEffect
+  | NotifyChangesRequestedEffect
   | NotifyDelegateEffect
   | NotifyEscalationEffect;
 
@@ -252,7 +302,9 @@ export type RejectionCode =
   | 'INVALID_TIMESTAMP'
   | 'INVALID_REQUEST_DATA'
   | 'NO_APPLICABLE_STAGE'
-  | 'ALREADY_DECIDED';
+  | 'ALREADY_DECIDED'
+  | 'CHANGES_NOT_ALLOWED'
+  | 'NOT_SUBMITTER';
 
 export interface RejectedEvent {
   event: WorkflowEvent;
