@@ -8,6 +8,31 @@ export const DEFAULT_TERMINAL_STATES: readonly TerminalStatus[] = [
   'CANCELLED'
 ] as const;
 
+export type RequestValue = string | number | boolean;
+
+/** What the request is about, keyed by the names declared in the definition's `fields`. */
+export type RequestData = Record<string, RequestValue>;
+
+export interface FieldDefinition {
+  name: string;
+  /** `date` is a calendar date, YYYY-MM-DD. */
+  type: 'number' | 'string' | 'boolean' | 'date';
+  required?: boolean;
+  /** For string fields only. */
+  allowedValues?: string[];
+}
+
+export interface RuleComparison {
+  field: string;
+  op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'in';
+  /** A list for `in`, otherwise a single value of the field's type. */
+  value: RequestValue | RequestValue[];
+}
+
+export type StageCondition =
+  | { all: readonly RuleComparison[] }
+  | { any: readonly RuleComparison[] };
+
 export interface StageDefinition {
   stageId: string;
   name?: string;
@@ -17,12 +42,16 @@ export interface StageDefinition {
   escalationStageId?: string;
   allowDelegation: boolean;
   allowSelfApproval?: boolean;
+  /** The stage is needed only when this matches the request data. Without it, always. */
+  when?: StageCondition;
 }
 
 export interface WorkflowDefinition {
   workflowId: string;
   name: string;
   stages: readonly StageDefinition[];
+  /** The data a request may carry. Undeclared data is refused. */
+  fields?: readonly FieldDefinition[];
   terminalStates?: readonly TerminalStatus[];
   /** Roles that may cancel a submitted request, in addition to its submitter. */
   cancellerRoles?: readonly string[];
@@ -32,6 +61,7 @@ export interface SubmitEvent {
   type: 'SUBMIT';
   actorId: string;
   timestamp: string;
+  data?: RequestData;
 }
 
 export interface ApproveEvent {
@@ -155,6 +185,10 @@ export interface WorkflowState {
   snapshotId: string;
   status: WorkflowStatus;
   submitterId: string | null;
+  /** Data given at submission. Absent on state saved by older versions. */
+  requestData?: RequestData | undefined;
+  /** Stages this request does not need, decided from its data at submission. */
+  skippedStageIds?: string[] | undefined;
   currentStageId: string | null;
   stageEnteredAt: string | null;
   assignedApproverIds: string[];
@@ -179,7 +213,9 @@ export type RejectionCode =
   | 'DELEGATION_EXPIRED'
   | 'NO_ESCALATION_STAGE'
   | 'INVALID_WORKFLOW_DEFINITION'
-  | 'INVALID_TIMESTAMP';
+  | 'INVALID_TIMESTAMP'
+  | 'INVALID_REQUEST_DATA'
+  | 'NO_APPLICABLE_STAGE';
 
 export interface RejectedEvent {
   event: WorkflowEvent;

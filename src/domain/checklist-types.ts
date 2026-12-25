@@ -6,6 +6,7 @@ import type {
   OutboxEffect,
   RejectEvent,
   RejectionCode,
+  RequestData,
   RoleAssignments,
   WorkflowDefinition,
   WorkflowState
@@ -86,6 +87,8 @@ interface TaskEventBase {
 export interface CompleteTaskEvent extends TaskEventBase {
   type: 'COMPLETE_TASK';
   documents?: SubmittedDocument[];
+  /** Request data for the task's approval workflow. */
+  approvalData?: RequestData;
   comment?: string;
 }
 

@@ -82,6 +82,55 @@ describe('HTTP API (Fastify inject)', () => {
     expect(body.auditTrail).toHaveLength(2);
   });
 
+  it('9b-2. applies stage rules to request data and accepts the saved state back', async () => {
+    const stage = { approverRole: 'R', slaHours: 24, allowDelegation: false };
+    const definition = {
+      workflowId: 'wf-raise',
+      name: 'Raise',
+      fields: [{ name: 'raisePercent', type: 'number', required: true }],
+      stages: [
+        { ...stage, stageId: 'manager', approverIds: ['mgr-1'] },
+        {
+          ...stage,
+          stageId: 'vp',
+          approverIds: ['vp-1'],
+          when: { all: [{ field: 'raisePercent', op: 'gt', value: 10 }] }
+        }
+      ]
+    };
+    const evaluate = (payload: object) =>
+      app.inject({ method: 'POST', url: '/v1/workflows/evaluate', payload });
+    const submit = (data: object) => ({
+      type: 'SUBMIT',
+      actorId: 'emp-1',
+      timestamp: '2026-06-01T09:00:00.000Z',
+      data
+    });
+
+    const first = await evaluate({ definition, events: [submit({ raisePercent: 6 })] });
+    expect(first.statusCode, first.body).toBe(200);
+    expect(first.json().state.skippedStageIds).toEqual(['vp']);
+
+    const second = await evaluate({
+      definition,
+      initialState: first.json().state,
+      events: [
+        {
+          type: 'APPROVE',
+          actorId: 'mgr-1',
+          stageId: 'manager',
+          timestamp: '2026-06-01T10:00:00.000Z',
+          idempotencyKey: 'k'
+        }
+      ]
+    });
+    expect(second.json().state.status).toBe('APPROVED');
+
+    const invalid = await evaluate({ definition, events: [submit({})] });
+    expect(invalid.statusCode, invalid.body).toBe(200);
+    expect(invalid.json().rejectedEvents[0].code).toBe('INVALID_REQUEST_DATA');
+  });
+
   it('9c. POST /v1/workflows/evaluate returns 400 RFC 7807 application/problem+json on validation errors', async () => {
     const res = await app.inject({
       method: 'POST',

@@ -1,4 +1,5 @@
 import { computeSnapshotId } from './canonical.js';
+import { findDataError, findRuleError, stageApplies } from './rules.js';
 import { parseTimestampMs, resolveRoleMembers } from './shared.js';
 import {
   DEFAULT_TERMINAL_STATES,
@@ -35,6 +36,8 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
       snapshotId: '',
       status: 'DRAFT',
       submitterId: null,
+      requestData: {},
+      skippedStageIds: [],
       currentStageId: null,
       stageEnteredAt: null,
       assignedApproverIds: [],
@@ -50,6 +53,8 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
     snapshotId: initialState.snapshotId,
     status: initialState.status,
     submitterId: initialState.submitterId,
+    requestData: { ...initialState.requestData },
+    skippedStageIds: [...(initialState.skippedStageIds ?? [])],
     currentStageId: initialState.currentStageId,
     stageEnteredAt: initialState.stageEnteredAt,
     assignedApproverIds: [...initialState.assignedApproverIds],
@@ -546,8 +551,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
-        const firstStage = definition.stages[0];
-        if (!firstStage) {
+        if (definition.stages.length === 0) {
           recordRejection(
             event,
             'INVALID_WORKFLOW_DEFINITION',
@@ -561,6 +565,32 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
             event,
             'INVALID_WORKFLOW_DEFINITION',
             'Workflow definition must not repeat a stageId.'
+          );
+          break;
+        }
+
+        const ruleError = findRuleError(definition);
+        if (ruleError !== null) {
+          recordRejection(event, 'INVALID_WORKFLOW_DEFINITION', ruleError);
+          break;
+        }
+        const data = event.data ?? {};
+        const dataError = findDataError(definition, data);
+        if (dataError !== null) {
+          recordRejection(event, 'INVALID_REQUEST_DATA', dataError);
+          break;
+        }
+
+        const skippedStageIds = definition.stages
+          .filter((s) => !stageApplies(s.when, data))
+          .map((s) => s.stageId);
+        const firstStage = definition.stages.find((s) => !skippedStageIds.includes(s.stageId));
+        if (!firstStage) {
+          // Approving with nobody asked is more likely a gap in the rules than the intent.
+          recordRejection(
+            event,
+            'NO_APPLICABLE_STAGE',
+            'No stage applies to this request, so nobody would approve it.'
           );
           break;
         }
@@ -580,6 +610,8 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
 
         state.status = 'PENDING';
         state.submitterId = event.actorId;
+        state.requestData = { ...data };
+        state.skippedStageIds = skippedStageIds;
         state.currentStageId = firstStage.stageId;
         state.stageEnteredAt = event.timestamp;
         state.assignedApproverIds = approverIds;
@@ -609,7 +641,11 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           toStatus: state.status,
           fromStageId,
           toStageId: state.currentStageId,
-          details: `Submitted by '${event.actorId}' into stage '${firstStage.stageId}'.`
+          details:
+            `Submitted by '${event.actorId}' into stage '${firstStage.stageId}'.` +
+            (skippedStageIds.length > 0
+              ? ` Stages not needed for this request: ${skippedStageIds.join(', ')}.`
+              : '')
         });
         break;
       }
@@ -680,7 +716,9 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         state.processedEventKeys.push(event.idempotencyKey);
 
         const completedStages = resolveCompletedStages(state.history, currentStage.stageId);
-        const nextStage = definition.stages.find((s) => !completedStages.has(s.stageId));
+        const nextStage = definition.stages.find(
+          (s) => !completedStages.has(s.stageId) && !state.skippedStageIds?.includes(s.stageId)
+        );
         if (nextStage) {
           const { approverIds } = resolveAssignedApprovers(
             nextStage,

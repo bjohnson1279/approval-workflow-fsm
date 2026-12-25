@@ -8,6 +8,7 @@ import {
   OutboxEffectSchema,
   RejectEventSchema,
   REJECTION_CODES,
+  RequestDataSchema,
   RoleAssignmentsSchema,
   WorkflowDefinitionSchema,
   WorkflowStateSchema
@@ -97,6 +98,7 @@ export const ChecklistEventSchema = z.discriminatedUnion('type', [
       type: z.literal('COMPLETE_TASK'),
       ...taskEventFields,
       documents: z.array(SubmittedDocumentSchema).optional(),
+      approvalData: RequestDataSchema.optional(),
       comment: z.string().optional()
     })
     .strict(),
