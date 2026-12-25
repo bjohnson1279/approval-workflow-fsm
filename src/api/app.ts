@@ -1,6 +1,6 @@
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
-import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import {
   jsonSchemaTransform,
   serializerCompiler,
@@ -16,15 +16,11 @@ import {
   HealthResponseSchema,
   ProblemDetailsSchema
 } from '../schemas/index.js';
+import { sendProblem } from './problem.js';
 
 export interface BuildAppOptions {
   logger?: boolean;
   enableDocs?: boolean;
-}
-
-interface ValidationIssue {
-  instancePath?: string;
-  message?: string;
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
@@ -66,44 +62,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
-  app.setErrorHandler((error: FastifyError, request, reply) => {
-    const isValidationError =
-      error.code === 'FST_ERR_VALIDATION' || Array.isArray(error.validation);
-
-    if (isValidationError) {
-      const validationIssues = (error.validation ?? []) as ValidationIssue[];
-      const errors = validationIssues.map((issue) => ({
-        path: issue.instancePath ? issue.instancePath.replace(/^\//, '').replace(/\//g, '.') : '',
-        message: issue.message ?? 'Invalid value'
-      }));
-
-      return reply
-        .code(400)
-        .header('content-type', 'application/problem+json; charset=utf-8')
-        .send({
-          type: 'https://httpstatuses.com/400',
-          title: 'Validation Error',
-          status: 400,
-          detail: error.message || 'Request validation failed.',
-          instance: request.url,
-          errors
-        });
-    }
-
-    const statusCode =
-      typeof error.statusCode === 'number' && error.statusCode >= 400 ? error.statusCode : 500;
-
-    return reply
-      .code(statusCode)
-      .header('content-type', 'application/problem+json; charset=utf-8')
-      .send({
-        type: `https://httpstatuses.com/${statusCode}`,
-        title: statusCode >= 500 ? 'Internal Server Error' : error.name || 'Request Error',
-        status: statusCode,
-        detail: statusCode >= 500 ? 'An unexpected error occurred.' : error.message,
-        instance: request.url
-      });
-  });
+  app.setErrorHandler(sendProblem);
 
   app.get(
     '/health',

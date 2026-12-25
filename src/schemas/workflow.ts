@@ -425,6 +425,8 @@ export const ProblemDetailsSchema = z.object({
   status: z.number().int(),
   detail: z.string(),
   instance: z.string().optional(),
+  /** A stable name for the problem, where the caller may want to react to it. */
+  code: z.string().optional(),
   errors: z
     .array(
       z.object({

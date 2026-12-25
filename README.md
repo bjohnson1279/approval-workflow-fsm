@@ -400,6 +400,77 @@ A manager is a member of one of the definition's `managerRoles`.
 - **Changing tasks:** A checklist that has started must keep the same set of task ids. Otherwise every event is rejected.
 - **Roles:** Send `roleAssignments` on every call. If a role has no members when its task opens, nobody is notified.
 
+## Leave Request Service
+
+The engine keeps nothing and trusts its caller. `src/service/` is a caller you can deploy: it checks who is signed in, saves each leave request, emails people and watches the deadlines. It runs on AWS Lambda, and `template.yaml` describes everything it needs.
+
+```mermaid
+flowchart LR
+    User -->|sign-in token| Gateway[API Gateway<br>verifies the token]
+    Gateway --> Api[API function<br>runs the engine]
+    Timer[Every 15 minutes] --> Deadlines[Deadline function<br>runs the engine]
+    Api -->|request and notifications,<br>saved together| Table[(DynamoDB)]
+    Deadlines --> Table
+    Table -->|new notifications| Notify[Notify function]
+    Notify --> SES[Amazon SES]
+```
+
+| Call | What it does |
+| --- | --- |
+| `POST /v1/leave-requests` | Submits `{ "leaveType": "VACATION", "startDate": "2027-03-01", "endDate": "2027-03-03", "note": "..." }` |
+| `GET /v1/leave-requests/{id}` | Shows a request to its submitter, their manager, HR and anyone who acted on it. Everyone else gets a 404. |
+| `POST /v1/leave-requests/{id}/actions` | Sends `{ "type": "APPROVE", "stageId": "manager" }`, or `REJECT`, `REQUEST_CHANGES`, `RESUBMIT` or `CANCEL` |
+
+- **Retries:** Both `POST` calls need an `Idempotency-Key` header. Repeating a call with the same key changes nothing.
+- **Trust:** The person, the time and the number of working days always come from the server.
+- **Policy:** `src/service/leave-policy.ts` holds the rules. By default the submitter's manager approves, and HR also approves unpaid leave and leave over 5 working days. A manager who takes more than 16 working hours loses the request to HR. Set your own time zone and holidays there.
+- **Policy changes:** They apply to new requests. Running requests keep the policy they were submitted under.
+- **No approver:** A request is refused if nobody could approve a step it needs, for example unpaid leave for the only person in HR. A late request isn't escalated if nobody could decide it there.
+- **Email:** Each message is sent at least once, so a crash at the wrong moment can repeat one. Messages that keep failing go to the `FailedNotifications` queue. The kind of leave is never in an email.
+- **Role size:** One save covers a request and its notifications, up to 100 items, so keep an approving role under 100 people.
+
+### Try It on Your Machine
+
+```bash
+npm ci
+npm run service:dev
+# In another terminal. The sample people are emp-1, mgr-1 and hr-1.
+curl -s localhost:3000/v1/leave-requests -H 'x-user-id: emp-1' -H 'idempotency-key: 1' \
+  -H 'content-type: application/json' \
+  -d '{"leaveType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-03"}'
+curl -s localhost:3000/v1/leave-requests/<id>/actions -H 'x-user-id: mgr-1' -H 'idempotency-key: 1' \
+  -H 'content-type: application/json' -d '{"type":"APPROVE","stageId":"manager"}'
+```
+
+This keeps everything in memory, prints emails to the log and believes the `x-user-id` header. The deployed service ignores that header.
+
+### Deploy It
+
+You need the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), an identity provider that issues JWTs, and a sender address verified in Amazon SES. A new SES account can only email verified addresses until AWS lifts that limit.
+
+```bash
+npm run service:build
+sam deploy --guided   # asks for JwtIssuer, JwtAudience, ActorClaim and SenderEmail
+TABLE_NAME=<TableName output> npm run service:import-people -- people.json
+```
+
+`people.json` lists who works for whom. Each `id` must equal the person's `ActorClaim` value in their token:
+
+```json
+{
+  "people": [
+    { "id": "emp-1", "name": "Erin", "email": "erin@example.com", "managerId": "mgr-1" },
+    { "id": "mgr-1", "name": "Morgan", "email": "morgan@example.com" },
+    { "id": "hr-1", "name": "Harper", "email": "harper@example.com" }
+  ],
+  "roles": { "HR": ["hr-1"] }
+}
+```
+
+Import it again after a change. People and roles that the file leaves out stay as they are, so list a role as `[]` to empty it. Deleting the stack keeps the table.
+
+To run the store's tests against DynamoDB Local, start it and set `DYNAMODB_ENDPOINT=http://localhost:8000` for `npm test`. CI always does.
+
 ## Four Deployment Targets
 
 ### 1. Importable ESM Library (Zero HTTP/Lambda Dependencies)

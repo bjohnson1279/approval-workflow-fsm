@@ -5,3 +5,6 @@ coverage/
 .env.*
 *.log
 .DS_Store
+build/
+samconfig.toml
+people.json
