@@ -38,6 +38,14 @@ export const StageConditionSchema = z.union([
   z.object({ any: z.array(RuleComparisonSchema).min(1) }).strict()
 ]);
 
+export const VotingSettingsSchema = z
+  .object({
+    rejection: z.enum(['FINAL', 'COUNTED']).optional(),
+    submitterInAll: z.enum(['EXCLUDED', 'INCLUDED']).optional(),
+    onEscalation: z.enum(['DROP_VOTES', 'KEEP_VOTES']).optional()
+  })
+  .strict();
+
 export const StageDefinitionSchema = z
   .object({
     stageId: z.string().min(1),
@@ -49,7 +57,8 @@ export const StageDefinitionSchema = z
     allowDelegation: z.boolean(),
     allowSelfApproval: z.boolean().optional(),
     when: StageConditionSchema.optional(),
-    requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional()
+    requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional(),
+    voting: VotingSettingsSchema.optional()
   })
   .strict();
 
@@ -59,6 +68,7 @@ export const WorkflowDefinitionSchema = z
     name: z.string().min(1),
     stages: z.array(StageDefinitionSchema).min(1),
     fields: z.array(FieldDefinitionSchema).optional(),
+    votingDefaults: VotingSettingsSchema.optional(),
     terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
     cancellerRoles: z.array(z.string().min(1)).optional()
   })
@@ -215,10 +225,12 @@ export const WorkflowStateSchema = z
     currentStageId: z.string().nullable(),
     stageEnteredAt: z.string().nullable(),
     assignedApproverIds: z.array(z.string()),
-    stageApprovals: z
+    stageVotes: z
       .array(
         z
           .object({
+            stageId: z.string(),
+            decision: z.enum(['APPROVE', 'REJECT']),
             actorId: z.string(),
             onBehalfOf: z.array(z.string()),
             timestamp: z.string()
@@ -262,7 +274,7 @@ export const REJECTION_CODES = [
   'INVALID_TIMESTAMP',
   'INVALID_REQUEST_DATA',
   'NO_APPLICABLE_STAGE',
-  'ALREADY_APPROVED'
+  'ALREADY_DECIDED'
 ] as const;
 
 export const RejectedEventSchema = z

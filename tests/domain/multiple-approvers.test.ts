@@ -62,7 +62,7 @@ describe('stages that need several approvers', () => {
     const first = run(definition, [submit, approve('b')]);
     expect(first.state.currentStageId).toBe('panel');
     expect(first.state.assignedApproverIds).toEqual(['a', 'c']);
-    expect(first.auditTrail.at(-1)?.details).toContain('(1 of 2)');
+    expect(first.auditTrail.at(-1)?.details).toContain('(1 of 2 approvals)');
     expect(
       EvaluateWorkflowRequestSchema.safeParse({ definition, initialState: first.state, events: [] })
         .success
@@ -70,7 +70,7 @@ describe('stages that need several approvers', () => {
 
     const second = run(definition, [approve('c', 4)], { initialState: first.state });
     expect(second.state.currentStageId).toBe('hr');
-    expect(second.state.stageApprovals).toEqual([]);
+    expect(second.state.stageVotes).toEqual([]);
     expect(second.state.outboxEffects.map((e) => e.recipientId)).toEqual(['h']);
 
     const done = run(definition, [approve('h', 5, 'hr')], { initialState: second.state });
@@ -99,12 +99,12 @@ describe('stages that need several approvers', () => {
       }
     ]);
     expect(result.state.status).toBe('REJECTED');
-    expect(result.state.stageApprovals).toEqual([]);
+    expect(result.state.stageVotes).toEqual([]);
   });
 
   it('counts a person once, and skips a replayed approval', () => {
     const result = run(define(panel(2)), [submit, approve('a'), approve('a'), approve('a', 4)]);
-    expect(codes(result)).toEqual(['ALREADY_APPROVED']);
+    expect(codes(result)).toEqual(['ALREADY_DECIDED']);
     expect(result.auditTrail[2]?.outcome).toBe('SKIPPED_IDEMPOTENT');
     expect(result.state.status).toBe('PENDING');
   });
@@ -114,10 +114,10 @@ describe('delegates', () => {
   it('does not count an approver and their delegate as two', () => {
     const definition = define(panel(2));
     expect(codes(run(definition, [submit, delegate('a', 'd'), approve('d'), approve('a')]))).toEqual([
-      'ALREADY_APPROVED'
+      'ALREADY_DECIDED'
     ]);
     expect(codes(run(definition, [submit, delegate('a', 'd'), approve('a'), approve('d')]))).toEqual([
-      'ALREADY_APPROVED'
+      'ALREADY_DECIDED'
     ]);
   });
 
@@ -130,7 +130,7 @@ describe('delegates', () => {
       // The first link has expired by now, but it was active when d passed it on.
       approve('e', 5)
     ]);
-    expect(codes(result)).toEqual(['ALREADY_APPROVED']);
+    expect(codes(result)).toEqual(['ALREADY_DECIDED']);
   });
 
   it('counts someone covering for two approvers once, in whichever place is free', () => {
@@ -225,7 +225,7 @@ describe('roles and escalation', () => {
       { type: 'TICK_SLA', asOfTimestamp: at(7) },
       approve('h', 8, 'hr')
     ]);
-    expect(result.state.stageApprovals).toEqual([]);
+    expect(result.state.stageVotes).toEqual([]);
     expect(result.state.status).toBe('APPROVED');
   });
 
@@ -243,6 +243,163 @@ describe('roles and escalation', () => {
       approve('h', 10, 'hr')
     ]);
     expect(result.state.currentStageId).toBe('panel');
-    expect(result.state.stageApprovals).toEqual([]);
+    expect(result.state.stageVotes).toEqual([]);
+  });
+});
+
+describe('voting settings', () => {
+  const reject = (actorId: string, hour = 3, stageId = 'panel'): WorkflowEvent => ({
+    type: 'REJECT',
+    actorId,
+    stageId,
+    timestamp: at(hour),
+    idempotencyKey: `no-${actorId}-${stageId}-${hour}`,
+    reason: 'no'
+  });
+  const counted = { rejection: 'COUNTED' } as const;
+
+  describe('rejection: COUNTED', () => {
+    it('rejects only once the required number is out of reach', () => {
+      const definition = define(panel(2, { voting: counted }));
+      const one = run(definition, [submit, reject('a')]);
+      expect(one.state.status).toBe('PENDING');
+      expect(one.state.assignedApproverIds).toEqual(['b', 'c']);
+      expect(one.state.history.at(-1)).toMatchObject({ eventType: 'REJECT', reason: 'no' });
+
+      const passed = [approve('b', 4), approve('c', 5)];
+      expect(run(definition, passed, { initialState: one.state }).state.status).toBe('APPROVED');
+      const failed = [approve('b', 4), reject('c', 5)];
+      expect(run(definition, failed, { initialState: one.state }).state.status).toBe('REJECTED');
+    });
+
+    it('rejects at once when everyone is needed', () => {
+      const definition = define(panel('ALL', { voting: counted }));
+      expect(run(definition, [submit, approve('a'), reject('b')]).state.status).toBe('REJECTED');
+    });
+
+    it('applies to stages that need one approval', () => {
+      const { requiredApprovals: _n, ...single } = panel(1, { voting: counted });
+      expect(run(define(single), [submit, reject('a'), approve('b')]).state.status).toBe('APPROVED');
+      expect(
+        run(define(single), [submit, reject('a'), reject('b'), reject('c')]).state.status
+      ).toBe('REJECTED');
+    });
+
+    it('gives an approver and their delegate one vote between them', () => {
+      const result = run(define(panel(2, { voting: counted })), [
+        submit,
+        delegate('a', 'd'),
+        reject('a'),
+        approve('d'),
+        approve('a', 4)
+      ]);
+      expect(codes(result)).toEqual(['ALREADY_DECIDED', 'ALREADY_DECIDED']);
+      expect(result.state.status).toBe('PENDING');
+    });
+  });
+
+  describe('submitterInAll', () => {
+    const byA = { ...submit, actorId: 'a' } as WorkflowEvent;
+
+    it('INCLUDED needs the submitter as well as everyone else', () => {
+      const definition = define(
+        panel('ALL', { approverIds: ['a', 'b'], voting: { submitterInAll: 'INCLUDED' } })
+      );
+      expect(run(definition, [byA, approve('b')]).state.status).toBe('PENDING');
+      expect(run(definition, [byA, approve('b'), approve('a', 4)]).state.status).toBe('APPROVED');
+    });
+
+    it('INCLUDED never lets the submitter approve alone', () => {
+      const voting = { submitterInAll: 'INCLUDED' } as const;
+      expect(codes(run(define(panel('ALL', { approverIds: ['a'], voting })), [byA]))).toEqual([
+        'INVALID_WORKFLOW_DEFINITION'
+      ]);
+      const { approverIds: _ids, ...byRole } = panel('ALL', { voting });
+      const result = run(define(byRole), [byA, approve('a')], { roleAssignments: { PANEL: ['a'] } });
+      expect(codes(result)).toEqual(['SELF_APPROVAL_FORBIDDEN']);
+    });
+
+    it('INCLUDED does not loosen stages that need a number of approvals', () => {
+      const definition = define(panel(2, { voting: { submitterInAll: 'INCLUDED' } }));
+      expect(codes(run(definition, [byA, approve('a')]))).toEqual(['SELF_APPROVAL_FORBIDDEN']);
+    });
+
+    it('EXCLUDED leaves the submitter out even when self-approval is allowed', () => {
+      const definition = define(
+        panel('ALL', {
+          approverIds: ['a', 'b'],
+          allowSelfApproval: true,
+          voting: { submitterInAll: 'EXCLUDED' }
+        })
+      );
+      expect(run(definition, [byA, approve('b')]).state.status).toBe('APPROVED');
+    });
+  });
+
+  describe('onEscalation', () => {
+    // The manager's stage escalates to the panel, which escalates to HR, so the request
+    // comes back to the panel after HR has stood in for the manager.
+    const comeBack = (voting?: StageDefinition['voting']) =>
+      run(
+        define(
+          { ...hr, stageId: 'mgr', approverIds: ['m'], slaHours: 2, escalationStageId: 'panel' },
+          panel(2, { escalationStageId: 'hr', ...(voting ? { voting } : {}) }),
+          hr
+        ),
+        [
+          submit,
+          { type: 'TICK_SLA', asOfTimestamp: at(3) },
+          approve('a', 4),
+          { type: 'TICK_SLA', asOfTimestamp: at(9) },
+          approve('h', 10, 'hr'),
+          approve('b', 11)
+        ]
+      );
+
+    it('KEEP_VOTES still counts them if the request returns to the stage', () => {
+      const result = comeBack({ onEscalation: 'KEEP_VOTES' });
+      expect(result.rejectedEvents).toEqual([]);
+      expect(result.state.status).toBe('APPROVED');
+      const asked = result.state.outboxEffects.filter(
+        (e) => e.type === 'NOTIFY_APPROVER' && e.recipientId === 'a'
+      );
+      expect(asked).toHaveLength(1);
+    });
+
+    it('DROP_VOTES makes the stage start again', () => {
+      expect(comeBack().state.status).toBe('PENDING');
+    });
+
+    it('KEEP_VOTES clears them once a stand-in settles the stage', () => {
+      const definition = define(
+        panel(2, { escalationStageId: 'hr', voting: { onEscalation: 'KEEP_VOTES' } }),
+        hr,
+        { ...hr, stageId: 'last' }
+      );
+      const events = [submit, approve('a'), { type: 'TICK_SLA', asOfTimestamp: at(7) } as const];
+      const escalated = run(definition, events);
+      expect(escalated.state.stageVotes).toHaveLength(1);
+      const settled = run(definition, [approve('h', 8, 'hr')], { initialState: escalated.state });
+      expect(settled.state.currentStageId).toBe('last');
+      expect(settled.state.stageVotes).toEqual([]);
+    });
+  });
+
+  it('uses votingDefaults for every stage unless the stage sets its own', () => {
+    const definition: WorkflowDefinition = {
+      ...define(panel(2), { ...panel(2), stageId: 'strict', voting: { rejection: 'FINAL' } }),
+      votingDefaults: counted
+    };
+    const lenient = run(definition, [submit, reject('a'), approve('b'), approve('c')]);
+    expect(lenient.state.currentStageId).toBe('strict');
+    const strict = run(definition, [reject('a', 5, 'strict')], { initialState: lenient.state });
+    expect(strict.state.status).toBe('REJECTED');
+    expect(
+      EvaluateWorkflowRequestSchema.safeParse({
+        definition,
+        initialState: run(definition, [submit, reject('a')]).state,
+        events: []
+      }).success
+    ).toBe(true);
   });
 });

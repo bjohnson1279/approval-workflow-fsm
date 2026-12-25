@@ -1,22 +1,25 @@
 import { computeSnapshotId } from './canonical.js';
-import { countDistinctApprovals, findRepresentedApprovers } from './quorum.js';
+import { findRepresentedApprovers, tallyVote, type Tally } from './quorum.js';
 import { findDataError, findRuleError, stageApplies } from './rules.js';
 import { parseTimestampMs, resolveRoleMembers } from './shared.js';
 import {
   DEFAULT_TERMINAL_STATES,
   type ActiveStageDelegation,
+  type ApproveEvent,
   type AuditEntry,
   type DelegationRule,
   type EvaluateWorkflowInput,
   type EvaluateWorkflowResult,
   type OutboxEffect,
+  type RejectEvent,
   type RejectedEvent,
   type RejectionCode,
   type RoleAssignments,
-  type StageApproval,
   type StageDefinition,
+  type StageVote,
   type TerminalStatus,
   type TransitionEntry,
+  type VotingSettings,
   type WorkflowDefinition,
   type WorkflowEvent,
   type WorkflowState,
@@ -43,7 +46,7 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
       currentStageId: null,
       stageEnteredAt: null,
       assignedApproverIds: [],
-      stageApprovals: [],
+      stageVotes: [],
       activeDelegations: [],
       processedEventKeys: [],
       history: [],
@@ -61,9 +64,9 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
     currentStageId: initialState.currentStageId,
     stageEnteredAt: initialState.stageEnteredAt,
     assignedApproverIds: [...initialState.assignedApproverIds],
-    stageApprovals: (initialState.stageApprovals ?? []).map((a) => ({
-      ...a,
-      onBehalfOf: [...a.onBehalfOf]
+    stageVotes: (initialState.stageVotes ?? []).map((v) => ({
+      ...v,
+      onBehalfOf: [...v.onBehalfOf]
     })),
     activeDelegations: initialState.activeDelegations.map((d) => ({ ...d })),
     processedEventKeys: [...initialState.processedEventKeys],
@@ -102,15 +105,36 @@ function resolveBaseApprovers(
     : resolveRoleMembers(stage.approverRole, roleAssignments);
 }
 
-/** The stage's own approvers who can count towards it, which leaves out a barred submitter. */
+/** A stage's own settings win over the definition's, which win over the built-in defaults. */
+function resolveVoting(
+  definition: WorkflowDefinition,
+  stage: StageDefinition
+): Required<VotingSettings> {
+  const defaults = definition.votingDefaults;
+  return {
+    rejection: stage.voting?.rejection ?? defaults?.rejection ?? 'FINAL',
+    submitterInAll:
+      stage.voting?.submitterInAll ??
+      defaults?.submitterInAll ??
+      (stage.allowSelfApproval ? 'INCLUDED' : 'EXCLUDED'),
+    onEscalation: stage.voting?.onEscalation ?? defaults?.onEscalation ?? 'DROP_VOTES'
+  };
+}
+
+/** The stage's own approvers whose votes can count, which may leave out the submitter. */
 function resolveEligibleApprovers(
+  definition: WorkflowDefinition,
   stage: StageDefinition,
   roleAssignments: RoleAssignments,
   submitterId: string | null
 ): string[] {
-  return [...new Set(resolveBaseApprovers(stage, roleAssignments))].filter(
-    (id) => stage.allowSelfApproval || id !== submitterId
-  );
+  const approvers = [...new Set(resolveBaseApprovers(stage, roleAssignments))];
+  const others = approvers.filter((id) => id !== submitterId);
+  if (stage.requiredApprovals !== 'ALL') return stage.allowSelfApproval ? approvers : others;
+
+  const included = resolveVoting(definition, stage).submitterInAll === 'INCLUDED';
+  // Being one voice among several is not the same as approving your own request alone.
+  return included && (stage.allowSelfApproval || others.length > 0) ? approvers : others;
 }
 
 /**
@@ -349,6 +373,103 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     });
   };
 
+  const withoutVoters = (stageId: string, approverIds: string[]): string[] => {
+    const voters = new Set(
+      (state.stageVotes ?? []).filter((v) => v.stageId === stageId).map((v) => v.actorId)
+    );
+    const waiting = approverIds.filter((id) => !voters.has(id));
+    return waiting.length > 0 ? waiting : approverIds;
+  };
+
+  /**
+   * Counts an authorized decision on a stage. Returns true when it settles the stage. Otherwise
+   * records it, either as a vote that leaves the stage waiting or as a rejected event.
+   */
+  const castVote = (
+    event: ApproveEvent | RejectEvent,
+    stage: StageDefinition,
+    timestampMs: number
+  ): boolean => {
+    const { rejection } = resolveVoting(definition, stage);
+    const requiredApprovals = stage.requiredApprovals ?? 1;
+    if (rejection === 'FINAL' && (event.type === 'REJECT' || requiredApprovals === 1)) return true;
+
+    const eligible = resolveEligibleApprovers(
+      definition,
+      stage,
+      roleAssignments,
+      state.submitterId
+    );
+    const vote: StageVote = {
+      stageId: stage.stageId,
+      decision: event.type,
+      actorId: event.actorId,
+      onBehalfOf: findRepresentedApprovers(
+        event.actorId,
+        eligible,
+        delegations,
+        state.activeDelegations.filter((d) => d.stageId === stage.stageId),
+        timestampMs
+      ),
+      timestamp: event.timestamp
+    };
+    if (vote.onBehalfOf.length === 0) {
+      recordRejection(
+        event,
+        'UNAUTHORIZED_APPROVER',
+        `'${event.actorId}' does not act for anyone whose vote counts on stage '${stage.stageId}'.`
+      );
+      return false;
+    }
+
+    const allVotes = state.stageVotes ?? [];
+    const { outcome, approvals, required }: Tally = tallyVote(
+      vote,
+      allVotes.filter((v) => v.stageId === stage.stageId),
+      eligible,
+      requiredApprovals
+    );
+    if (outcome === 'APPROVED' || outcome === 'REJECTED') return true;
+    if (outcome === 'REPEAT') {
+      recordRejection(
+        event,
+        'ALREADY_DECIDED',
+        `'${event.actorId}' cannot vote again on stage '${stage.stageId}': they, or everyone they act for, have already been counted.`
+      );
+      return false;
+    }
+
+    const reason = event.type === 'APPROVE' ? event.comment : event.reason;
+    state.processedEventKeys.push(event.idempotencyKey);
+    state.stageVotes = [...allVotes, vote];
+    state.assignedApproverIds = state.assignedApproverIds.filter((id) => id !== event.actorId);
+    state.history.push({
+      fromStatus: state.status,
+      toStatus: state.status,
+      fromStageId: stage.stageId,
+      toStageId: stage.stageId,
+      eventType: event.type,
+      actorId: event.actorId,
+      timestamp: event.timestamp,
+      ...(reason !== undefined ? { reason } : {}),
+      escalated: false
+    });
+    const verb = event.type === 'APPROVE' ? 'approved' : 'voted against';
+    auditTrail.push({
+      sequence: ++sequence,
+      eventType: event.type,
+      timestamp: event.timestamp,
+      actorId: event.actorId,
+      outcome: 'APPLIED',
+      fromStatus: state.status,
+      toStatus: state.status,
+      fromStageId: stage.stageId,
+      toStageId: stage.stageId,
+      details: `Stage '${stage.stageId}' ${verb} by '${event.actorId}' (${approvals} of ${required} approvals).`
+    });
+    return false;
+  };
+
   const applySlaTick = (event: { type: 'TICK_SLA'; asOfTimestamp: string }): void => {
     const fromStatus = state.status;
     const fromStageId = state.currentStageId;
@@ -452,17 +573,20 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return;
     }
 
-    const { approverIds } = resolveAssignedApprovers(
+    const { approverIds: resolved } = resolveAssignedApprovers(
       escalationStage,
       delegations,
       roleAssignments,
       asOfMs
     );
+    const approverIds = withoutVoters(escalationStage.stageId, resolved);
 
     state.currentStageId = escalationStage.stageId;
     state.stageEnteredAt = event.asOfTimestamp;
+    if (resolveVoting(definition, currentStage).onEscalation === 'DROP_VOTES') {
+      state.stageVotes = (state.stageVotes ?? []).filter((v) => v.stageId !== currentStage.stageId);
+    }
     state.assignedApproverIds = approverIds;
-    state.stageApprovals = [];
 
     state.history.push({
       fromStatus,
@@ -620,16 +744,19 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         }
 
         const unreachable = definition.stages.find((s) => {
-          if (typeof s.requiredApprovals !== 'number' || s.requiredApprovals <= 1) return false;
+          if (s.requiredApprovals === undefined || s.requiredApprovals === 1) return false;
           // Role membership can change later, but a fixed list that is too short never works.
           if (!s.approverIds || s.approverIds.length === 0) return false;
-          return resolveEligibleApprovers(s, roleAssignments, event.actorId).length < s.requiredApprovals;
+          const minimum = s.requiredApprovals === 'ALL' ? 1 : s.requiredApprovals;
+          return (
+            resolveEligibleApprovers(definition, s, roleAssignments, event.actorId).length < minimum
+          );
         });
         if (unreachable) {
           recordRejection(
             event,
             'INVALID_WORKFLOW_DEFINITION',
-            `Stage '${unreachable.stageId}' needs ${unreachable.requiredApprovals} approvals but lists too few approvers besides the submitter.`
+            `Stage '${unreachable.stageId}' lists too few approvers who can approve a request from '${event.actorId}'.`
           );
           break;
         }
@@ -722,7 +849,14 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         if (
           state.submitterId !== null &&
           event.actorId === state.submitterId &&
-          !currentStage.allowSelfApproval
+          !currentStage.allowSelfApproval &&
+          // Only `submitterInAll: INCLUDED` makes a barred submitter eligible.
+          !resolveEligibleApprovers(
+            definition,
+            currentStage,
+            roleAssignments,
+            state.submitterId
+          ).includes(event.actorId)
         ) {
           recordRejection(
             event,
@@ -752,92 +886,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
-        if (currentStage.requiredApprovals !== undefined && currentStage.requiredApprovals !== 1) {
-          const eligible = resolveEligibleApprovers(
-            currentStage,
-            roleAssignments,
-            state.submitterId
-          );
-          const approval: StageApproval = {
-            actorId: event.actorId,
-            onBehalfOf: findRepresentedApprovers(
-              event.actorId,
-              eligible,
-              delegations,
-              state.activeDelegations.filter((d) => d.stageId === currentStage.stageId),
-              approveMs
-            ),
-            timestamp: event.timestamp
-          };
-          if (approval.onBehalfOf.length === 0) {
-            recordRejection(
-              event,
-              'UNAUTHORIZED_APPROVER',
-              `'${event.actorId}' does not act for anyone who can approve stage '${currentStage.stageId}'.`
-            );
-            break;
-          }
-
-          const earlier = state.stageApprovals ?? [];
-          const isRepeat =
-            earlier.some((a) => a.actorId === event.actorId) ||
-            countDistinctApprovals([...earlier, approval]) === countDistinctApprovals(earlier);
-          const approvals = isRepeat ? earlier : [...earlier, approval];
-
-          const needsAll = currentStage.requiredApprovals === 'ALL';
-          const required = needsAll ? eligible.length : Number(currentStage.requiredApprovals);
-          // ALL follows current membership, so approvals for people who have left don't count.
-          const counted = countDistinctApprovals(
-            needsAll
-              ? approvals.map((a) => ({
-                  ...a,
-                  onBehalfOf: a.onBehalfOf.filter((id) => eligible.includes(id))
-                }))
-              : approvals
-          );
-
-          // A repeat is still useful once enough others have left for the stage to be complete.
-          if (isRepeat && counted < required) {
-            recordRejection(
-              event,
-              'ALREADY_APPROVED',
-              `'${event.actorId}' cannot add another approval to stage '${currentStage.stageId}': they, or everyone they act for, have already been counted.`
-            );
-            break;
-          }
-
-          if (counted < required) {
-            state.processedEventKeys.push(event.idempotencyKey);
-            state.stageApprovals = approvals;
-            state.assignedApproverIds = state.assignedApproverIds.filter(
-              (id) => id !== event.actorId
-            );
-            state.history.push({
-              fromStatus,
-              toStatus: 'PENDING',
-              fromStageId,
-              toStageId: fromStageId,
-              eventType: 'APPROVE',
-              actorId: event.actorId,
-              timestamp: event.timestamp,
-              ...(event.comment !== undefined ? { reason: event.comment } : {}),
-              escalated: false
-            });
-            auditTrail.push({
-              sequence: ++sequence,
-              eventType: 'APPROVE',
-              timestamp: event.timestamp,
-              actorId: event.actorId,
-              outcome: 'APPLIED',
-              fromStatus,
-              toStatus: state.status,
-              fromStageId,
-              toStageId: fromStageId,
-              details: `Stage '${currentStage.stageId}' approved by '${event.actorId}' (${counted} of ${required}).`
-            });
-            break;
-          }
-        }
+        if (!castVote(event, currentStage, approveMs)) break;
 
         state.processedEventKeys.push(event.idempotencyKey);
 
@@ -846,18 +895,21 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           (s) => !completedStages.has(s.stageId) && !state.skippedStageIds?.includes(s.stageId)
         );
         if (nextStage) {
-          const { approverIds } = resolveAssignedApprovers(
+          const { approverIds: resolved } = resolveAssignedApprovers(
             nextStage,
             delegations,
             roleAssignments,
             approveMs
           );
+          const approverIds = withoutVoters(nextStage.stageId, resolved);
 
           state.status = 'PENDING';
           state.currentStageId = nextStage.stageId;
           state.stageEnteredAt = event.timestamp;
+          state.stageVotes = (state.stageVotes ?? []).filter(
+            (v) => !completedStages.has(v.stageId)
+          );
           state.assignedApproverIds = approverIds;
-          state.stageApprovals = [];
 
           state.history.push({
             fromStatus,
@@ -892,7 +944,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           state.currentStageId = null;
           state.stageEnteredAt = null;
           state.assignedApproverIds = [];
-          state.stageApprovals = [];
+          state.stageVotes = [];
 
           state.history.push({
             fromStatus,
@@ -980,12 +1032,14 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
+        if (!castVote(event, currentStage, rejectMs)) break;
+
         state.processedEventKeys.push(event.idempotencyKey);
         state.status = 'REJECTED';
         state.currentStageId = null;
         state.stageEnteredAt = null;
         state.assignedApproverIds = [];
-        state.stageApprovals = [];
+        state.stageVotes = [];
 
         state.history.push({
           fromStatus,
@@ -1169,7 +1223,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         state.currentStageId = null;
         state.stageEnteredAt = null;
         state.assignedApproverIds = [];
-        state.stageApprovals = [];
+        state.stageVotes = [];
 
         state.history.push({
           fromStatus,

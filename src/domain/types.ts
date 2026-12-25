@@ -33,6 +33,25 @@ export type StageCondition =
   | { all: readonly RuleComparison[] }
   | { any: readonly RuleComparison[] };
 
+export interface VotingSettings {
+  /**
+   * FINAL (default): one rejection rejects the request. COUNTED: a rejection is one vote, and
+   * the request is rejected once the stage can no longer get the approvals it needs.
+   */
+  rejection?: 'FINAL' | 'COUNTED';
+  /**
+   * Whether ALL includes a submitter who is also an approver. Defaults to INCLUDED if the stage
+   * has `allowSelfApproval`, otherwise EXCLUDED. INCLUDED lets them approve alongside the
+   * others, but never as the only approver unless `allowSelfApproval` is set.
+   */
+  submitterInAll?: 'EXCLUDED' | 'INCLUDED';
+  /**
+   * What happens to a stage's votes when it escalates. DROP_VOTES (default) discards them.
+   * KEEP_VOTES keeps them in case the request comes back to the stage.
+   */
+  onEscalation?: 'DROP_VOTES' | 'KEEP_VOTES';
+}
+
 export interface StageDefinition {
   stageId: string;
   name?: string;
@@ -44,11 +63,10 @@ export interface StageDefinition {
   allowSelfApproval?: boolean;
   /** The stage is needed only when this matches the request data. Without it, always. */
   when?: StageCondition;
-  /**
-   * How many different people must approve. Defaults to 1. ALL means every approver except
-   * the submitter. One rejection still rejects the request.
-   */
+  /** How many different people must approve, or ALL of the stage's approvers. Defaults to 1. */
   requiredApprovals?: number | 'ALL';
+  /** Overrides the definition's `votingDefaults` for this stage. */
+  voting?: VotingSettings;
 }
 
 export interface WorkflowDefinition {
@@ -57,6 +75,8 @@ export interface WorkflowDefinition {
   stages: readonly StageDefinition[];
   /** The data a request may carry. Undeclared data is refused. */
   fields?: readonly FieldDefinition[];
+  /** Voting settings for every stage that doesn't set its own. */
+  votingDefaults?: VotingSettings;
   terminalStates?: readonly TerminalStatus[];
   /** Roles that may cancel a submitted request, in addition to its submitter. */
   cancellerRoles?: readonly string[];
@@ -134,9 +154,11 @@ export interface ActiveStageDelegation {
   expiresAt: string;
 }
 
-export interface StageApproval {
+export interface StageVote {
+  stageId: string;
+  decision: 'APPROVE' | 'REJECT';
   actorId: string;
-  /** The stage approvers this person could speak for when they approved. */
+  /** The stage approvers this person could speak for when they voted. */
   onBehalfOf: string[];
   timestamp: string;
 }
@@ -204,8 +226,8 @@ export interface WorkflowState {
   currentStageId: string | null;
   stageEnteredAt: string | null;
   assignedApproverIds: string[];
-  /** Approvals gathered so far on the current stage, when it needs more than one. */
-  stageApprovals?: StageApproval[] | undefined;
+  /** Votes that have not settled a stage yet. */
+  stageVotes?: StageVote[] | undefined;
   activeDelegations: ActiveStageDelegation[];
   processedEventKeys: string[];
   history: TransitionEntry[];
@@ -230,7 +252,7 @@ export type RejectionCode =
   | 'INVALID_TIMESTAMP'
   | 'INVALID_REQUEST_DATA'
   | 'NO_APPLICABLE_STAGE'
-  | 'ALREADY_APPROVED';
+  | 'ALREADY_DECIDED';
 
 export interface RejectedEvent {
   event: WorkflowEvent;
