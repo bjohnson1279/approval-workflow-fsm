@@ -16,6 +16,9 @@ import {
   type RejectEvent,
   type RejectedEvent,
   type RejectionCode,
+  type RemindApproverEffect,
+  type ReminderSettings,
+  type RemindSubmitterEffect,
   type RequestData,
   type RoleAssignments,
   type ResubmitEvent,
@@ -76,6 +79,7 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
     activeDelegations: initialState.activeDelegations.map((d) => ({ ...d })),
     processedEventKeys: [...initialState.processedEventKeys],
     history: initialState.history.map((h) => ({ ...h })),
+    lastReminderAt: initialState.lastReminderAt ?? null,
     lastEventAt: initialState.lastEventAt ?? initialState.history.at(-1)?.timestamp ?? null,
     // Earlier effects were already handed to the caller; repeating them would notify twice.
     outboxEffects: []
@@ -148,6 +152,18 @@ function resolveChanges(
   return {
     allowed: stage?.changes?.allowed ?? defaults?.allowed ?? true,
     onResubmit: stage?.changes?.onResubmit ?? defaults?.onResubmit ?? 'RESTART'
+  };
+}
+
+function resolveReminders(
+  definition: WorkflowDefinition,
+  stage: StageDefinition
+): Required<ReminderSettings> {
+  return {
+    hoursBeforeDeadline: [],
+    changesEveryHours: 0,
+    ...definition.reminderDefaults,
+    ...stage.reminders
   };
 }
 
@@ -592,6 +608,45 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     return false;
   };
 
+  /** Reminders that fell due after `remindedAt`, in hours since the wait began, up to `elapsed`. */
+  const buildReminders = (
+    stage: StageDefinition,
+    sentBack: TransitionEntry | undefined,
+    remindedAt: number,
+    elapsed: number
+  ): Array<RemindApproverEffect | RemindSubmitterEffect> => {
+    const { hoursBeforeDeadline, changesEveryHours } = resolveReminders(definition, stage);
+    const base = { stageId: stage.stageId, workflowId: definition.workflowId };
+
+    if (sentBack) {
+      const isDue =
+        changesEveryHours > 0 &&
+        Math.floor(elapsed / changesEveryHours) > Math.floor(remindedAt / changesEveryHours);
+      if (!isDue || state.submitterId === null) return [];
+      return [
+        {
+          type: 'REMIND_SUBMITTER',
+          recipientId: state.submitterId,
+          ...base,
+          hoursWaiting: elapsed,
+          ...(sentBack.reason !== undefined ? { reason: sentBack.reason } : {})
+        }
+      ];
+    }
+
+    const isDue = hoursBeforeDeadline.some((hours) => {
+      const remindAt = stage.slaHours - hours;
+      return remindAt > remindedAt && remindAt <= elapsed;
+    });
+    if (!isDue) return [];
+    return state.assignedApproverIds.map((recipientId) => ({
+      type: 'REMIND_APPROVER',
+      recipientId,
+      ...base,
+      hoursLeft: stage.slaHours - elapsed
+    }));
+  };
+
   let countWorkTime: ReturnType<typeof createWorkTimeCounter> | undefined;
 
   const applySlaTick = (event: { type: 'TICK_SLA'; asOfTimestamp: string }): void => {
@@ -607,7 +662,14 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
       return;
     }
 
-    if (state.status !== 'PENDING' || !state.currentStageId || !state.stageEnteredAt) {
+    // While the submitter has the request there is no deadline, but reminders still run.
+    const sentBack =
+      state.status === 'CHANGES_REQUESTED'
+        ? state.history.findLast((h) => h.eventType === 'REQUEST_CHANGES')
+        : undefined;
+    const waitingStageId = sentBack ? sentBack.fromStageId : state.currentStageId;
+    const waitingSince = sentBack ? sentBack.timestamp : state.stageEnteredAt;
+    if (!waitingStageId || !waitingSince) {
       auditTrail.push({
         sequence: ++sequence,
         eventType: 'TICK_SLA',
@@ -618,7 +680,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         toStatus: state.status,
         fromStageId,
         toStageId: state.currentStageId,
-        details: 'Workflow is not in PENDING state; SLA check skipped.'
+        details: 'Nobody has been asked to act; SLA check skipped.'
       });
       return;
     }
@@ -630,7 +692,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     }
 
     const asOfMs = parseTimestampMs(event.asOfTimestamp);
-    const enteredMs = parseTimestampMs(state.stageEnteredAt);
+    const enteredMs = parseTimestampMs(waitingSince);
     if (asOfMs === null || enteredMs === null) {
       recordRejection(
         event,
@@ -657,12 +719,12 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     }
     state.lastEventAt = event.asOfTimestamp;
 
-    const currentStage = findStage(definition, state.currentStageId);
+    const currentStage = findStage(definition, waitingStageId);
     if (!currentStage) {
       recordRejection(
         event,
         'INVALID_WORKFLOW_DEFINITION',
-        `Current stage '${state.currentStageId}' was not found in workflow definition.`
+        `Current stage '${waitingStageId}' was not found in workflow definition.`
       );
       return;
     }
@@ -670,24 +732,37 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     const { calendar } = definition;
     const countsWorkingHours = calendar !== undefined && currentStage.slaClock !== 'ELAPSED';
     if (countsWorkingHours) countWorkTime ??= createWorkTimeCounter(calendar);
-    const elapsedMs =
-      countsWorkingHours && countWorkTime
-        ? countWorkTime(enteredMs, asOfMs)
-        : asOfMs - enteredMs;
-    const elapsedHours = elapsedMs / MS_PER_HOUR;
+    const hoursUntil = (ms: number): number =>
+      (countsWorkingHours && countWorkTime ? countWorkTime(enteredMs, ms) : ms - enteredMs) /
+      MS_PER_HOUR;
+    const elapsedHours = hoursUntil(asOfMs);
     const clockNote = countsWorkingHours ? ' of working time' : '';
-    if (elapsedHours < currentStage.slaHours) {
+    if (sentBack || elapsedHours < currentStage.slaHours) {
+      const lastReminderMs = state.lastReminderAt ? parseTimestampMs(state.lastReminderAt) : null;
+      // A reminder from before this wait began doesn't count.
+      const remindedAt = lastReminderMs === null ? 0 : Math.max(0, hoursUntil(lastReminderMs));
+      const reminders = buildReminders(currentStage, sentBack, remindedAt, elapsedHours);
+      if (reminders.length > 0) {
+        state.lastReminderAt = event.asOfTimestamp;
+        state.outboxEffects.push(...reminders);
+      }
       auditTrail.push({
         sequence: ++sequence,
         eventType: 'TICK_SLA',
         timestamp: event.asOfTimestamp,
         actorId: null,
-        outcome: 'NOOP',
+        outcome: reminders.length > 0 ? 'APPLIED' : 'NOOP',
         fromStatus,
         toStatus: state.status,
         fromStageId,
         toStageId: state.currentStageId,
-        details: `SLA not breached (${elapsedHours.toFixed(2)}h${clockNote} < ${currentStage.slaHours}h).`
+        details:
+          (sentBack
+            ? `Waiting for changes for ${elapsedHours.toFixed(2)}h${clockNote}.`
+            : `SLA not breached (${elapsedHours.toFixed(2)}h${clockNote} < ${currentStage.slaHours}h).`) +
+          (reminders.length > 0
+            ? ` Reminded ${reminders.map((r) => `'${r.recipientId}'`).join(', ')}.`
+            : '')
       });
       return;
     }

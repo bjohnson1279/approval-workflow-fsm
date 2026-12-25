@@ -63,6 +63,8 @@ export interface ChecklistTaskDefinition {
    * otherwise CALENDAR.
    */
   dueDayType?: 'WORKING' | 'CALENDAR';
+  /** Overrides the checklist's `reminderDaysBefore`. An empty list turns reminders off. */
+  reminderDaysBefore?: readonly number[];
   requiredDocuments?: readonly DocumentRequirement[];
   /** When set, completing the task submits this workflow, and approval finishes the task. */
   approval?: WorkflowDefinition;
@@ -74,6 +76,11 @@ export interface ChecklistDefinition {
   tasks: readonly ChecklistTaskDefinition[];
   /** When people work. Task approvals use it too, unless they have their own. */
   calendar?: WorkCalendar;
+  /**
+   * Remind a task's owners this many days before its due date, counted like the due date itself.
+   * 0 is the due date. Off by default.
+   */
+  reminderDaysBefore?: readonly number[];
   /** Roles that may skip any task, unblock tasks, move the start date and cancel. */
   managerRoles?: readonly string[];
 }
@@ -170,6 +177,7 @@ interface TaskEffectBase {
 export type ChecklistEffect =
   | (TaskEffectBase & { type: 'NOTIFY_TASK_READY'; dueDate: string | null })
   | (TaskEffectBase & { type: 'NOTIFY_TASK_OVERDUE'; dueDate: string })
+  | (TaskEffectBase & { type: 'REMIND_TASK_OWNER'; dueDate: string })
   | (TaskEffectBase & { type: 'NOTIFY_DUE_DATE_CHANGED'; dueDate: string })
   | (TaskEffectBase & { type: 'NOTIFY_TASK_BLOCKED'; reason: string })
   | {
@@ -199,6 +207,8 @@ export interface ChecklistTaskState {
   documents: SubmittedDocument[];
   /** The due date already reported as overdue, so each due date is reported once. */
   overdueNotifiedFor: string | null;
+  /** The day the owners last heard the due date, so that no reminder repeats it. */
+  lastRemindedOn?: string | null | undefined;
   /** One approval workflow per submission; the last one is current. */
   approvals: WorkflowState[];
 }

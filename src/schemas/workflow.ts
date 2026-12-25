@@ -54,6 +54,13 @@ export const ChangeSettingsSchema = z
   })
   .strict();
 
+export const ReminderSettingsSchema = z
+  .object({
+    hoursBeforeDeadline: z.array(z.number().positive()).optional(),
+    changesEveryHours: z.number().nonnegative().optional()
+  })
+  .strict();
+
 const timeOfDaySchema = z.string().regex(/^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/);
 
 export const WorkCalendarSchema = z
@@ -79,7 +86,8 @@ export const StageDefinitionSchema = z
     when: StageConditionSchema.optional(),
     requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional(),
     voting: VotingSettingsSchema.optional(),
-    changes: ChangeSettingsSchema.optional()
+    changes: ChangeSettingsSchema.optional(),
+    reminders: ReminderSettingsSchema.optional()
   })
   .strict();
 
@@ -92,6 +100,7 @@ export const WorkflowDefinitionSchema = z
     fields: z.array(FieldDefinitionSchema).optional(),
     votingDefaults: VotingSettingsSchema.optional(),
     changeDefaults: ChangeSettingsSchema.optional(),
+    reminderDefaults: ReminderSettingsSchema.optional(),
     terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
     cancellerRoles: z.array(z.string().min(1)).optional()
   })
@@ -281,6 +290,25 @@ export const OutboxEffectSchema = z.discriminatedUnion('type', [
       workflowId: z.string(),
       elapsedHours: z.number()
     })
+    .strict(),
+  z
+    .object({
+      type: z.literal('REMIND_APPROVER'),
+      recipientId: z.string(),
+      stageId: z.string(),
+      workflowId: z.string(),
+      hoursLeft: z.number()
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('REMIND_SUBMITTER'),
+      recipientId: z.string(),
+      stageId: z.string(),
+      workflowId: z.string(),
+      hoursWaiting: z.number(),
+      reason: z.string().optional()
+    })
     .strict()
 ]);
 
@@ -311,6 +339,7 @@ export const WorkflowStateSchema = z
     processedEventKeys: z.array(z.string()),
     history: z.array(TransitionEntrySchema),
     lastEventAt: z.string().nullable().optional(),
+    lastReminderAt: z.string().nullable().optional(),
     outboxEffects: z.array(OutboxEffectSchema)
   })
   .strict();

@@ -263,6 +263,22 @@ Without a `calendar`, `slaHours` counts every hour. With one, it counts only wor
 - `hours` can't cross midnight. Daylight saving changes are handled.
 - The calendar isn't saved in the state. Changing it also changes the deadlines of running requests.
 
+### Reminders
+
+Reminders are off until you set `reminderDefaults` on the definition, or `reminders` on a stage, which wins:
+
+```json
+{ "reminderDefaults": { "hoursBeforeDeadline": [24, 4], "changesEveryHours": 24 } }
+```
+
+| Setting | Sends |
+| --- | --- |
+| `hoursBeforeDeadline` | `REMIND_APPROVER` to each approver still waiting, when that many hours are left. Values that aren't below the stage's `slaHours` are ignored. |
+| `changesEveryHours` | `REMIND_SUBMITTER` each time that many hours pass while the submitter has the request. `0` turns it off. |
+
+- `TICK_SLA` sends them, so they are only as punctual as your scheduler. If a check is late and several are due, it sends one.
+- Hours count the same way as the stage's `slaHours`, so they are working hours if the stage uses a calendar.
+
 ## Request Data and Rules
 
 Declare what a request may carry in the definition's `fields`, then give a stage a `when` rule so that it applies only to some requests. Here, raises over 10% also need the VP:
@@ -371,13 +387,14 @@ The engine checks the type of each value, not whether it's true. Have your serve
 | `TASK_APPROVAL` | The approver, or the submitter for `RESUBMIT` | Passes an `APPROVE`, `REJECT`, `REQUEST_CHANGES`, `RESUBMIT` or `DELEGATE` event to the task's approval |
 | `CHANGE_START_DATE` | Whoever started it, or a manager | Moves the due dates of unfinished tasks |
 | `CANCEL` | Whoever started it, or a manager | Stops the checklist and any running approvals |
-| `TICK` | Your scheduler | Reports overdue tasks and escalates late approvals |
+| `TICK` | Your scheduler | Reports overdue tasks, sends reminders and escalates late approvals |
 
 A manager is a member of one of the definition's `managerRoles`.
 
 - **Completion:** The checklist is `COMPLETED` once every required task is done or skipped. Optional tasks can still be finished afterwards.
 - **Due dates:** `dueOffsetDays` counts calendar days, including weekends. A task is overdue the day after its due date, judged by the date written in the tick's own UTC offset, so send ticks in the office's local time.
 - **Working days:** With a [`calendar`](#business-hours-and-holidays) on the checklist, `dueOffsetDays` counts working days instead, and overdue tasks are judged in the calendar's time zone. An offset of `0` on a day off means the next working day. Set `dueDayType` to `"CALENDAR"` on a task to count every day. Task approvals use the checklist's calendar unless they have their own. Saved due dates change only when the start date does.
+- **Reminders:** Set `reminderDaysBefore` on the checklist, or on a task, which wins. For example, `[3, 0]` sends `REMIND_TASK_OWNER` three days before the due date and on the day. Days count the same way as `dueOffsetDays`. Blocked tasks get no reminders. For task approvals, set [`reminderDefaults`](#reminders) on the approval.
 - **Approvals:** A rejected task reopens for its owner. Every attempt stays in the task's `approvals`. If the approval is sent back for changes, the task waits on whoever completed it. The [approval rules](#approval-rules) above still apply, including no self-approval.
 - **Documents:** Send a `reference` to the stored file, not its contents. The engine checks who is listed in `signedBy`. It doesn't verify the signature itself.
 - **Changing tasks:** A checklist that has started must keep the same set of task ids. Otherwise every event is rejected.

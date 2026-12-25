@@ -21,6 +21,7 @@ const id = z.string().min(1);
 const calendarDateSchema = z.iso.date();
 /** Ten years either way; far beyond any onboarding, and safely inside the Date range. */
 const MAX_OFFSET_DAYS = 3650;
+const reminderDaysSchema = z.array(z.number().int().min(0).max(MAX_OFFSET_DAYS));
 
 export const ChecklistStatusSchema = z.enum([
   'NOT_STARTED',
@@ -57,6 +58,7 @@ export const ChecklistTaskDefinitionSchema = z
     dependsOn: z.array(id).optional(),
     dueOffsetDays: z.number().int().min(-MAX_OFFSET_DAYS).max(MAX_OFFSET_DAYS).optional(),
     dueDayType: z.enum(['WORKING', 'CALENDAR']).optional(),
+    reminderDaysBefore: reminderDaysSchema.optional(),
     requiredDocuments: z
       .array(
         z
@@ -77,6 +79,7 @@ export const ChecklistDefinitionSchema = z
     name: id,
     tasks: z.array(ChecklistTaskDefinitionSchema).min(1),
     calendar: WorkCalendarSchema.optional(),
+    reminderDaysBefore: reminderDaysSchema.optional(),
     managerRoles: z.array(id).optional()
   })
   .strict();
@@ -168,6 +171,9 @@ export const ChecklistEffectSchema = z.discriminatedUnion('type', [
     .object({ type: z.literal('NOTIFY_TASK_OVERDUE'), ...taskEffectFields, dueDate: z.string() })
     .strict(),
   z
+    .object({ type: z.literal('REMIND_TASK_OWNER'), ...taskEffectFields, dueDate: z.string() })
+    .strict(),
+  z
     .object({
       type: z.literal('NOTIFY_DUE_DATE_CHANGED'),
       ...taskEffectFields,
@@ -213,6 +219,7 @@ export const ChecklistTaskStateSchema = z
     reason: z.string().nullable(),
     documents: z.array(SubmittedDocumentSchema),
     overdueNotifiedFor: z.string().nullable(),
+    lastRemindedOn: z.string().nullable().optional(),
     approvals: z.array(WorkflowStateSchema)
   })
   .strict();
