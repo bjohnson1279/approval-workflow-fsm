@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Leave request service on top of approval-workflow-fsm.
+
+Parameters:
+  JwtIssuer:
+    Type: String
+    Description: Issuer URL of your identity provider, exactly as in its tokens (Cognito, Auth0, Entra ID or Okta).
+    AllowedPattern: https://.+
+  JwtAudience:
+    Type: String
+    Description: The audience, or the Cognito app client ID, that tokens must be issued for.
+    MinLength: 1
+  ActorClaim:
+    Type: String
+    Default: sub
+    Description: The token claim that identifies a person. Use one that users can't change themselves.
+  SenderEmail:
+    Type: String
+    Description: The address that emails come from. It must be verified in Amazon SES.
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  DeadlineCheckSchedule:
+    Type: String
+    Default: rate(15 minutes)
+    Description: How often to send reminders and escalate late requests.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 15
+    CodeUri: build/service/
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        NODE_OPTIONS: --enable-source-maps
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: open, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: open-requests
+          KeySchema:
+            - { AttributeName: open, KeyType: HASH }
+            - { AttributeName: pk, KeyType: RANGE }
+          Projection: { ProjectionType: KEYS_ONLY }
+      StreamSpecification: { StreamViewType: KEYS_ONLY }
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        DefaultAuthorizer: SignIn
+        Authorizers:
+          SignIn:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Ref JwtIssuer
+              audience: [!Ref JwtAudience]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.handler
+      Environment:
+        Variables:
+          ACTOR_CLAIM: !Ref ActorClaim
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt Table.Arn
+      Events:
+        Any:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: '/{proxy+}', Method: ANY }
+
+  DeadlineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: deadlines.handler
+      Timeout: 300
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt Table.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub '${Table.Arn}/index/open-requests'
+      Events:
+        Check:
+          Type: ScheduleV2
+          Properties: { ScheduleExpression: !Ref DeadlineCheckSchedule }
+
+  NotifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: notify.handler
+      Timeout: 60
+      Environment:
+        Variables:
+          SENDER_EMAIL: !Ref SenderEmail
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt Table.Arn
+            - Effect: Allow
+              Action: ses:SendEmail
+              Resource: '*'
+              Condition:
+                StringEquals: { 'ses:FromAddress': !Ref SenderEmail }
+      Events:
+        NewNotification:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Table.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 10
+            MaximumRetryAttempts: 8
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"pk":{"S":[{"prefix":"NOTIFICATION#"}]}}}}'
+            DestinationConfig:
+              OnFailure: { Type: SQS, Destination: !GetAtt FailedNotifications.Arn }
+
+  FailedNotifications:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt Api.ApiEndpoint
+  TableName:
+    Value: !Ref Table
+  FailedNotificationsUrl:
+    Value: !Ref FailedNotifications

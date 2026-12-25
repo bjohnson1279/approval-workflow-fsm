@@ -32,7 +32,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "start": "node dist/server.js",
-    "dev": "tsx watch src/server.ts"
+    "dev": "tsx watch src/server.ts",
+    "service:dev": "tsx watch src/service/dev-server.ts",
+    "service:build": "esbuild api=src/service/handlers/api.ts deadlines=src/service/handlers/deadlines.ts notify=src/service/handlers/notify.ts --bundle --platform=node --target=node22 --format=cjs --out-extension:.js=.cjs --sourcemap --outdir=build/service",
+    "service:import-people": "tsx scripts/import-people.ts"
   },
   "dependencies": {
     "zod": "^4.6.7"
@@ -45,8 +48,12 @@
     "fastify-type-provider-zod": "^7.0.0"
   },
   "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@aws-sdk/client-sesv2": "^3.1197.0",
+    "@aws-sdk/lib-dynamodb": "^3.1197.0",
     "@types/aws-lambda": "^8.10.147",
     "@types/node": "^22.13.4",
+    "esbuild": "^0.28.2",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vitest": "^4.1.12"

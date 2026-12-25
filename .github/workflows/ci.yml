@@ -11,6 +11,10 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ['8000:8000']
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,6 +33,17 @@ jobs:
 
       - name: Run tests
         run: npm test
+        env:
+          DYNAMODB_ENDPOINT: http://localhost:8000
 
       - name: Build
         run: npm run build
+
+      - name: Build the service
+        run: npm run service:build
+
+      - name: Validate the AWS template
+        run: sam validate --lint
+        env:
+          AWS_DEFAULT_REGION: us-west-2
+          SAM_CLI_TELEMETRY: '0'
