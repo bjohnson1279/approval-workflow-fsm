@@ -161,6 +161,56 @@ describe('HTTP API (Fastify inject)', () => {
     expect(body.errors.length).toBeGreaterThan(0);
   });
 
+  it('sends a request back and accepts it again from the saved state', async () => {
+    const definition = {
+      workflowId: 'w',
+      name: 'w',
+      stages: [
+        {
+          stageId: 's',
+          approverRole: 'R',
+          approverIds: ['m'],
+          slaHours: 5,
+          allowDelegation: false
+        }
+      ]
+    };
+    const evaluate = (payload: object) =>
+      app.inject({ method: 'POST', url: '/v1/workflows/evaluate', payload });
+
+    const sentBack = await evaluate({
+      definition,
+      events: [
+        { type: 'SUBMIT', actorId: 'emp', timestamp: '2026-06-01T01:00:00.000Z' },
+        {
+          type: 'REQUEST_CHANGES',
+          actorId: 'm',
+          stageId: 's',
+          timestamp: '2026-06-01T02:00:00.000Z',
+          idempotencyKey: 'c',
+          reason: 'wrong dates'
+        }
+      ]
+    });
+    expect(sentBack.statusCode).toBe(200);
+    expect(sentBack.json().state.status).toBe('CHANGES_REQUESTED');
+
+    const resubmitted = await evaluate({
+      definition,
+      initialState: sentBack.json().state,
+      events: [
+        {
+          type: 'RESUBMIT',
+          actorId: 'emp',
+          timestamp: '2026-06-01T03:00:00.000Z',
+          idempotencyKey: 'r'
+        }
+      ]
+    });
+    expect(resubmitted.statusCode).toBe(200);
+    expect(resubmitted.json().state).toMatchObject({ status: 'PENDING', currentStageId: 's' });
+  });
+
   it('9d. GET /docs/json serves OpenAPI 3.1 specification when enableDocs is true', async () => {
     const res = await app.inject({
       method: 'GET',

@@ -6,7 +6,9 @@ import type {
   OutboxEffect,
   RejectEvent,
   RejectionCode,
+  RequestChangesEvent,
   RequestData,
+  ResubmitEvent,
   RoleAssignments,
   WorkflowDefinition,
   WorkflowState
@@ -109,7 +111,12 @@ export interface UnblockTaskEvent extends TaskEventBase {
 export interface TaskApprovalEvent {
   type: 'TASK_APPROVAL';
   taskId: string;
-  approval: ApproveEvent | RejectEvent | DelegateEvent;
+  approval:
+    | ApproveEvent
+    | RejectEvent
+    | RequestChangesEvent
+    | ResubmitEvent
+    | DelegateEvent;
 }
 
 export interface ChangeStartDateEvent {
