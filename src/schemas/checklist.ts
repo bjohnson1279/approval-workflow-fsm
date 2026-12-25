@@ -12,6 +12,7 @@ import {
   RequestDataSchema,
   ResubmitEventSchema,
   RoleAssignmentsSchema,
+  WorkCalendarSchema,
   WorkflowDefinitionSchema,
   WorkflowStateSchema
 } from './workflow.js';
@@ -55,6 +56,7 @@ export const ChecklistTaskDefinitionSchema = z
     required: z.boolean().optional(),
     dependsOn: z.array(id).optional(),
     dueOffsetDays: z.number().int().min(-MAX_OFFSET_DAYS).max(MAX_OFFSET_DAYS).optional(),
+    dueDayType: z.enum(['WORKING', 'CALENDAR']).optional(),
     requiredDocuments: z
       .array(
         z
@@ -74,6 +76,7 @@ export const ChecklistDefinitionSchema = z
     checklistId: id,
     name: id,
     tasks: z.array(ChecklistTaskDefinitionSchema).min(1),
+    calendar: WorkCalendarSchema.optional(),
     managerRoles: z.array(id).optional()
   })
   .strict();

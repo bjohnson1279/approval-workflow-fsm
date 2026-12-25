@@ -54,6 +54,17 @@ export const ChangeSettingsSchema = z
   })
   .strict();
 
+const timeOfDaySchema = z.string().regex(/^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/);
+
+export const WorkCalendarSchema = z
+  .object({
+    timeZone: z.string().min(1),
+    workDays: z.array(z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'])).min(1).optional(),
+    hours: z.object({ start: timeOfDaySchema, end: timeOfDaySchema }).strict().optional(),
+    holidays: z.array(z.iso.date()).optional()
+  })
+  .strict();
+
 export const StageDefinitionSchema = z
   .object({
     stageId: z.string().min(1),
@@ -61,6 +72,7 @@ export const StageDefinitionSchema = z
     approverRole: z.string().min(1),
     approverIds: z.array(z.string().min(1)).optional(),
     slaHours: z.number().positive(),
+    slaClock: z.enum(['WORKING', 'ELAPSED']).optional(),
     escalationStageId: z.string().min(1).optional(),
     allowDelegation: z.boolean(),
     allowSelfApproval: z.boolean().optional(),
@@ -76,6 +88,7 @@ export const WorkflowDefinitionSchema = z
     workflowId: z.string().min(1),
     name: z.string().min(1),
     stages: z.array(StageDefinitionSchema).min(1),
+    calendar: WorkCalendarSchema.optional(),
     fields: z.array(FieldDefinitionSchema).optional(),
     votingDefaults: VotingSettingsSchema.optional(),
     changeDefaults: ChangeSettingsSchema.optional(),

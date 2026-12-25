@@ -64,12 +64,30 @@ export interface ChangeSettings {
   onResubmit?: 'RESTART' | 'RESUME';
 }
 
+export type Weekday = 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' | 'SUN';
+
+export interface WorkCalendar {
+  /** IANA name, such as America/Denver. */
+  timeZone: string;
+  /** Defaults to Monday to Friday. */
+  workDays?: readonly Weekday[];
+  /** Local times, HH:MM. Defaults to 09:00 to 17:00. An end of 24:00 means midnight. */
+  hours?: { start: string; end: string };
+  /** Dates nobody works, YYYY-MM-DD. */
+  holidays?: readonly string[];
+}
+
 export interface StageDefinition {
   stageId: string;
   name?: string;
   approverRole: string;
   approverIds?: readonly string[];
   slaHours: number;
+  /**
+   * What `slaHours` counts: WORKING hours of the definition's calendar, or all ELAPSED hours.
+   * Defaults to WORKING if the definition has a calendar, otherwise ELAPSED.
+   */
+  slaClock?: 'WORKING' | 'ELAPSED';
   escalationStageId?: string;
   allowDelegation: boolean;
   allowSelfApproval?: boolean;
@@ -87,6 +105,8 @@ export interface WorkflowDefinition {
   workflowId: string;
   name: string;
   stages: readonly StageDefinition[];
+  /** When people work. With it, SLAs count working hours unless a stage sets `slaClock`. */
+  calendar?: WorkCalendar;
   /** The data a request may carry. Undeclared data is refused. */
   fields?: readonly FieldDefinition[];
   /** Voting settings for every stage that doesn't set its own. */
@@ -255,6 +275,7 @@ export interface NotifyEscalationEffect {
   fromStageId: string;
   toStageId: string;
   workflowId: string;
+  /** Working hours if the stage's SLA counts those. */
   elapsedHours: number;
 }
 

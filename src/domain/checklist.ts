@@ -1,3 +1,4 @@
+import { addWorkDays, findCalendarError, getLocalDate } from './calendar.js';
 import { computeSnapshotId } from './canonical.js';
 import type {
   CancelChecklistEvent,
@@ -44,14 +45,30 @@ const applied = (details: string): Outcome => ({ ok: true, details });
 
 const isSettled = (status: TaskStatus): boolean => status === 'DONE' || status === 'SKIPPED';
 
-function computeDueDate(task: ChecklistTaskDefinition, startDate: string): string | null {
+function computeDueDate(
+  { calendar }: ChecklistDefinition,
+  task: ChecklistTaskDefinition,
+  startDate: string
+): string | null {
   if (task.dueOffsetDays === undefined) return null;
+  if (calendar && task.dueDayType !== 'CALENDAR') {
+    return addWorkDays(calendar, startDate, task.dueOffsetDays);
+  }
   const ms = Date.parse(`${startDate}T00:00:00.000Z`) + task.dueOffsetDays * MS_PER_DAY;
   return new Date(ms).toISOString().slice(0, 10);
 }
 
 function findDefinitionError(definition: ChecklistDefinition): string | null {
   if (definition.tasks.length === 0) return 'Checklist must declare at least one task.';
+
+  const calendarError = findCalendarError(definition.calendar);
+  if (calendarError !== null) return calendarError;
+  const dayTask = definition.calendar
+    ? undefined
+    : definition.tasks.find((t) => t.dueDayType === 'WORKING');
+  if (dayTask) {
+    return `Task '${dayTask.taskId}' counts working days, but the checklist has no calendar.`;
+  }
 
   const dependencies = new Map<string, readonly string[]>();
   for (const task of definition.tasks) {
@@ -224,10 +241,13 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
   ): { approval: WorkflowState; rejection: { code: ChecklistRejectionCode; message: string } | undefined } => {
     if (!task.approval) throw new Error(`Task '${task.taskId}' has no approval workflow.`);
     const cancelling = cancellerId !== undefined;
+    const approvalDefinition = definition.calendar
+      ? { calendar: definition.calendar, ...task.approval }
+      : task.approval;
     const result = evaluateWorkflow({
       definition: cancelling
-        ? { ...task.approval, cancellerRoles: [CHECKLIST_CANCELLER_ROLE] }
-        : task.approval,
+        ? { ...approvalDefinition, cancellerRoles: [CHECKLIST_CANCELLER_ROLE] }
+        : approvalDefinition,
       ...(current ? { initialState: current } : {}),
       events: [event],
       delegations,
@@ -267,7 +287,7 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
       taskId: task.taskId,
       status: 'WAITING',
       assigneeIds: [],
-      dueDate: computeDueDate(task, event.startDate),
+      dueDate: computeDueDate(definition, task, event.startDate),
       completedBy: null,
       completedAt: null,
       reason: null,
@@ -476,7 +496,7 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
     for (const taskState of state.tasks) {
       const task = definitions.get(taskState.taskId);
       if (!task || isSettled(taskState.status)) continue;
-      const dueDate = computeDueDate(task, event.startDate);
+      const dueDate = computeDueDate(definition, task, event.startDate);
       if (dueDate === null || dueDate === taskState.dueDate) continue;
       taskState.dueDate = dueDate;
       if (taskState.status === 'OPEN' || taskState.status === 'BLOCKED') {
@@ -532,7 +552,11 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
     if (state.status !== 'IN_PROGRESS' && state.status !== 'COMPLETED') {
       return { ok: true, noop: true, details: `Checklist is '${state.status}'; nothing to check.` };
     }
-    const today = event.asOfTimestamp.slice(0, 10);
+    const asOfMs = parseTimestampMs(event.asOfTimestamp);
+    const today =
+      definition.calendar && asOfMs !== null
+        ? getLocalDate(definition.calendar, asOfMs)
+        : event.asOfTimestamp.slice(0, 10);
     const changes: string[] = [];
 
     for (const taskState of state.tasks) {

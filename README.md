@@ -241,6 +241,28 @@ Set `changeDefaults` on the definition, or `changes` on a stage, which wins. The
 
 With `RESUME`, the submitter can change data that an earlier stage already approved, and that stage isn't asked again. If no stage would be left to review the changes, the request restarts instead of being approved.
 
+### Business Hours and Holidays
+
+Without a `calendar`, `slaHours` counts every hour. With one, it counts only working hours:
+
+```json
+{
+  "calendar": {
+    "timeZone": "America/Denver",
+    "workDays": ["MON", "TUE", "WED", "THU", "FRI"],
+    "hours": { "start": "09:00", "end": "17:00" },
+    "holidays": ["2026-11-26", "2026-12-25"]
+  }
+}
+```
+
+- Only `timeZone` is required. The other values above, apart from `holidays`, are the defaults. No holidays are built in, so list your own and add each new year's.
+- **Check your `slaHours` when you add a calendar.** With the default hours, `24` becomes three working days instead of one day.
+- Set `slaClock` to `"ELAPSED"` on a stage that must count every hour.
+- For working days without office hours, use `"hours": { "start": "00:00", "end": "24:00" }`.
+- `hours` can't cross midnight. Daylight saving changes are handled.
+- The calendar isn't saved in the state. Changing it also changes the deadlines of running requests.
+
 ## Request Data and Rules
 
 Declare what a request may carry in the definition's `fields`, then give a stage a `when` rule so that it applies only to some requests. Here, raises over 10% also need the VP:
@@ -355,6 +377,7 @@ A manager is a member of one of the definition's `managerRoles`.
 
 - **Completion:** The checklist is `COMPLETED` once every required task is done or skipped. Optional tasks can still be finished afterwards.
 - **Due dates:** `dueOffsetDays` counts calendar days, including weekends. A task is overdue the day after its due date, judged by the date written in the tick's own UTC offset, so send ticks in the office's local time.
+- **Working days:** With a [`calendar`](#business-hours-and-holidays) on the checklist, `dueOffsetDays` counts working days instead, and overdue tasks are judged in the calendar's time zone. An offset of `0` on a day off means the next working day. Set `dueDayType` to `"CALENDAR"` on a task to count every day. Task approvals use the checklist's calendar unless they have their own. Saved due dates change only when the start date does.
 - **Approvals:** A rejected task reopens for its owner. Every attempt stays in the task's `approvals`. If the approval is sent back for changes, the task waits on whoever completed it. The [approval rules](#approval-rules) above still apply, including no self-approval.
 - **Documents:** Send a `reference` to the stored file, not its contents. The engine checks who is listed in `signedBy`. It doesn't verify the signature itself.
 - **Changing tasks:** A checklist that has started must keep the same set of task ids. Otherwise every event is rejected.

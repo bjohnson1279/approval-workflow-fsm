@@ -38,6 +38,8 @@ export {
   type TickSlaEvent,
   type TransitionEntry,
   type VotingSettings,
+  type Weekday,
+  type WorkCalendar,
   type WorkflowDefinition,
   type WorkflowEvent,
   type WorkflowState,
