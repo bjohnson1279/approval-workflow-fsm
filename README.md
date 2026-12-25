@@ -84,6 +84,8 @@ stateDiagram-v2
     "snapshotId": "c2f4...",
     "status": "PENDING",
     "submitterId": "emp-1",
+    "requestData": {},
+    "skippedStageIds": [],
     "currentStageId": "stage-dept-head",
     "stageEnteredAt": "2026-06-01T11:00:00.000Z",
     "assignedApproverIds": ["head-1"],
@@ -181,6 +183,53 @@ stateDiagram-v2
 - **Notifications:** `outboxEffects` holds only what the current call produced. Save the state and queue its effects together. Replaying all events without `initialState` produces every effect again.
 
 The engine trusts `actorId`, `roleAssignments`, and `initialState`. The calling service must verify who is acting before it sends them.
+
+## Request Data and Rules
+
+Declare what a request may carry in the definition's `fields`, then give a stage a `when` rule so that it applies only to some requests. Here, raises over 10% also need the VP:
+
+```json
+{
+  "definition": {
+    "workflowId": "wf-raise",
+    "name": "Compensation change",
+    "fields": [
+      { "name": "raisePercent", "type": "number", "required": true },
+      { "name": "effectiveDate", "type": "date" }
+    ],
+    "stages": [
+      { "stageId": "manager", "approverRole": "MANAGER", "approverIds": ["mgr-1"], "slaHours": 24, "allowDelegation": true },
+      {
+        "stageId": "vp",
+        "approverRole": "VP",
+        "approverIds": ["vp-1"],
+        "slaHours": 48,
+        "allowDelegation": true,
+        "when": { "all": [{ "field": "raisePercent", "op": "gt", "value": 10 }] }
+      },
+      { "stageId": "hr", "approverRole": "HR", "approverIds": ["hr-1"], "slaHours": 48, "allowDelegation": false }
+    ]
+  },
+  "events": [
+    {
+      "type": "SUBMIT",
+      "actorId": "emp-1",
+      "timestamp": "2026-06-01T09:00:00.000Z",
+      "data": { "raisePercent": 6, "effectiveDate": "2026-07-01" }
+    }
+  ]
+}
+```
+
+- **Field types:** `number`, `string`, `boolean` and `date` (YYYY-MM-DD). A string field can list its `allowedValues`. Missing required fields, undeclared fields and values of the wrong type are rejected as `INVALID_REQUEST_DATA`.
+- **Rules:** Use `all` or `any` with the operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte` and `in`. Only numbers and dates can be ordered. A rule that can't work, such as one on an undeclared field, is rejected at submission.
+- **Missing data:** If an optional field is missing and the rule depends on it, the stage is kept.
+- **No matching stage:** A request that needs no stage at all is rejected as `NO_APPLICABLE_STAGE`, not approved.
+- **When rules run:** Once, at submission. The result is saved in `state.skippedStageIds`, and the data in `state.requestData`.
+- **Escalation:** A late stage still escalates to its `escalationStageId`, even if the rules skipped that stage.
+- **Onboarding:** Send the same data for a task's approval as `approvalData` on `COMPLETE_TASK`.
+
+The engine checks the type of each value, not whether it's true. Have your server work out values that rules depend on, such as the raise percentage, from your own records.
 
 ## Onboarding Checklists
 

@@ -22,11 +22,10 @@ import type {
   TickChecklistEvent
 } from './checklist-types.js';
 import { evaluateWorkflow } from './engine.js';
-import { parseTimestampMs, resolveRoleMembers } from './shared.js';
+import { isCalendarDate, parseTimestampMs, resolveRoleMembers } from './shared.js';
 import type { WorkflowEvent, WorkflowState } from './types.js';
 
 const MS_PER_DAY = 86_400_000;
-const CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Lets a checklist cancellation close its running approvals under the real actor's name. */
 const CHECKLIST_CANCELLER_ROLE = '__CHECKLIST_CANCELLER__';
@@ -44,13 +43,6 @@ const reject = (code: ChecklistRejectionCode, message: string): Outcome => ({
 const applied = (details: string): Outcome => ({ ok: true, details });
 
 const isSettled = (status: TaskStatus): boolean => status === 'DONE' || status === 'SKIPPED';
-
-function isCalendarDate(value: string): boolean {
-  if (!CALENDAR_DATE.test(value)) return false;
-  const ms = Date.parse(`${value}T00:00:00.000Z`);
-  // The round trip catches dates such as 2026-02-30 that some parsers roll forward.
-  return !Number.isNaN(ms) && new Date(ms).toISOString().startsWith(value);
-}
 
 function computeDueDate(task: ChecklistTaskDefinition, startDate: string): string | null {
   if (task.dueOffsetDays === undefined) return null;
@@ -316,6 +308,12 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
         `Task '${task.taskId}' is '${taskState.status}' and cannot be completed.`
       );
     }
+    if (event.approvalData !== undefined && !task.approval) {
+      return reject(
+        'INVALID_REQUEST_DATA',
+        `Task '${task.taskId}' has no approval to send approvalData to.`
+      );
+    }
     const missing = findMissingDocument(task, event);
     if (missing !== null) return reject('MISSING_DOCUMENT', missing);
 
@@ -323,7 +321,8 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
       const { approval, rejection } = runApproval(task, undefined, {
         type: 'SUBMIT',
         actorId: event.actorId,
-        timestamp: event.timestamp
+        timestamp: event.timestamp,
+        ...(event.approvalData !== undefined ? { data: event.approvalData } : {})
       });
       if (rejection) return reject(rejection.code, rejection.message);
       taskState.approvals.push(approval);

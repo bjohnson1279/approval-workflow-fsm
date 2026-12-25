@@ -12,6 +12,32 @@ export const WorkflowStatusSchema = z.enum([
   'CANCELLED'
 ]);
 
+const requestValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+
+export const RequestDataSchema = z.record(z.string(), requestValueSchema);
+
+export const FieldDefinitionSchema = z
+  .object({
+    name: z.string().min(1),
+    type: z.enum(['number', 'string', 'boolean', 'date']),
+    required: z.boolean().optional(),
+    allowedValues: z.array(z.string()).min(1).optional()
+  })
+  .strict();
+
+export const RuleComparisonSchema = z
+  .object({
+    field: z.string().min(1),
+    op: z.enum(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in']),
+    value: z.union([requestValueSchema, z.array(requestValueSchema).min(1)])
+  })
+  .strict();
+
+export const StageConditionSchema = z.union([
+  z.object({ all: z.array(RuleComparisonSchema).min(1) }).strict(),
+  z.object({ any: z.array(RuleComparisonSchema).min(1) }).strict()
+]);
+
 export const StageDefinitionSchema = z
   .object({
     stageId: z.string().min(1),
@@ -21,7 +47,8 @@ export const StageDefinitionSchema = z
     slaHours: z.number().positive(),
     escalationStageId: z.string().min(1).optional(),
     allowDelegation: z.boolean(),
-    allowSelfApproval: z.boolean().optional()
+    allowSelfApproval: z.boolean().optional(),
+    when: StageConditionSchema.optional()
   })
   .strict();
 
@@ -30,6 +57,7 @@ export const WorkflowDefinitionSchema = z
     workflowId: z.string().min(1),
     name: z.string().min(1),
     stages: z.array(StageDefinitionSchema).min(1),
+    fields: z.array(FieldDefinitionSchema).optional(),
     terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
     cancellerRoles: z.array(z.string().min(1)).optional()
   })
@@ -39,7 +67,8 @@ export const SubmitEventSchema = z
   .object({
     type: z.literal('SUBMIT'),
     actorId: z.string().min(1),
-    timestamp: isoTimestampSchema
+    timestamp: isoTimestampSchema,
+    data: RequestDataSchema.optional()
   })
   .strict();
 
@@ -180,6 +209,8 @@ export const WorkflowStateSchema = z
     snapshotId: z.string(),
     status: WorkflowStatusSchema,
     submitterId: z.string().nullable(),
+    requestData: RequestDataSchema.optional(),
+    skippedStageIds: z.array(z.string()).optional(),
     currentStageId: z.string().nullable(),
     stageEnteredAt: z.string().nullable(),
     assignedApproverIds: z.array(z.string()),
@@ -216,7 +247,9 @@ export const REJECTION_CODES = [
   'DELEGATION_EXPIRED',
   'NO_ESCALATION_STAGE',
   'INVALID_WORKFLOW_DEFINITION',
-  'INVALID_TIMESTAMP'
+  'INVALID_TIMESTAMP',
+  'INVALID_REQUEST_DATA',
+  'NO_APPLICABLE_STAGE'
 ] as const;
 
 export const RejectedEventSchema = z
