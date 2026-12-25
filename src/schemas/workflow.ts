@@ -38,6 +38,14 @@ export const StageConditionSchema = z.union([
   z.object({ any: z.array(RuleComparisonSchema).min(1) }).strict()
 ]);
 
+export const VotingSettingsSchema = z
+  .object({
+    rejection: z.enum(['FINAL', 'COUNTED']).optional(),
+    submitterInAll: z.enum(['EXCLUDED', 'INCLUDED']).optional(),
+    onEscalation: z.enum(['DROP_VOTES', 'KEEP_VOTES']).optional()
+  })
+  .strict();
+
 export const StageDefinitionSchema = z
   .object({
     stageId: z.string().min(1),
@@ -48,7 +56,9 @@ export const StageDefinitionSchema = z
     escalationStageId: z.string().min(1).optional(),
     allowDelegation: z.boolean(),
     allowSelfApproval: z.boolean().optional(),
-    when: StageConditionSchema.optional()
+    when: StageConditionSchema.optional(),
+    requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional(),
+    voting: VotingSettingsSchema.optional()
   })
   .strict();
 
@@ -58,6 +68,7 @@ export const WorkflowDefinitionSchema = z
     name: z.string().min(1),
     stages: z.array(StageDefinitionSchema).min(1),
     fields: z.array(FieldDefinitionSchema).optional(),
+    votingDefaults: VotingSettingsSchema.optional(),
     terminalStates: z.array(TerminalStatusSchema).min(1).optional(),
     cancellerRoles: z.array(z.string().min(1)).optional()
   })
@@ -214,6 +225,19 @@ export const WorkflowStateSchema = z
     currentStageId: z.string().nullable(),
     stageEnteredAt: z.string().nullable(),
     assignedApproverIds: z.array(z.string()),
+    stageVotes: z
+      .array(
+        z
+          .object({
+            stageId: z.string(),
+            decision: z.enum(['APPROVE', 'REJECT']),
+            actorId: z.string(),
+            onBehalfOf: z.array(z.string()),
+            timestamp: z.string()
+          })
+          .strict()
+      )
+      .optional(),
     activeDelegations: z.array(ActiveStageDelegationSchema),
     processedEventKeys: z.array(z.string()),
     history: z.array(TransitionEntrySchema),
@@ -249,7 +273,8 @@ export const REJECTION_CODES = [
   'INVALID_WORKFLOW_DEFINITION',
   'INVALID_TIMESTAMP',
   'INVALID_REQUEST_DATA',
-  'NO_APPLICABLE_STAGE'
+  'NO_APPLICABLE_STAGE',
+  'ALREADY_DECIDED'
 ] as const;
 
 export const RejectedEventSchema = z

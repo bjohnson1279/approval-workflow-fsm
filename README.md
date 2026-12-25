@@ -89,6 +89,7 @@ stateDiagram-v2
     "currentStageId": "stage-dept-head",
     "stageEnteredAt": "2026-06-01T11:00:00.000Z",
     "assignedApproverIds": ["head-1"],
+    "stageVotes": [],
     "activeDelegations": [],
     "processedEventKeys": ["approve-mgr-1"],
     "lastEventAt": "2026-06-01T11:00:00.000Z",
@@ -177,12 +178,39 @@ stateDiagram-v2
 ## Approval Rules
 
 - **Approvers:** A stage's `approverIds` decide who can act. If it has none, members of its `approverRole` can act, as listed in the request's `roleAssignments` (for example `{ "HR": ["hr-1", "hr-2"] }`). If neither names anyone, every approval is rejected.
+- **Several approvers:** A stage needs one approval unless it sets `requiredApprovals` to a number or `"ALL"`. Each approval must come from a different person acting for a different approver, so an approver and their delegate count once.
+- **`"ALL"`:** This follows `roleAssignments` as people join or leave. If the last missing approver leaves, someone who already approved can approve again, with a new `idempotencyKey`, to finish the stage.
+- **Not enough approvers:** Submission is refused if a stage's `approverIds` can't reach the number it needs. Role membership can change, so a role that is too small isn't refused. The stage waits.
 - **Cancelling:** Only the submitter, or a member of one of the definition's `cancellerRoles`, can cancel a submitted request. A draft has no recorded submitter, so the caller must control who can cancel it.
 - **Escalation:** An approval after an escalation counts for the stage that approved and the stage that timed out. Any stage that was jumped over is still asked. Progress is read from `state.history`, so save it in full.
 - **Event order:** An event earlier than `state.lastEventAt` is rejected as `OUT_OF_ORDER_EVENT`, and an older `TICK_SLA` is skipped. The engine has no clock, so set timestamps on your server and never accept them from the user.
 - **Notifications:** `outboxEffects` holds only what the current call produced. Save the state and queue its effects together. Replaying all events without `initialState` produces every effect again.
 
 The engine trusts `actorId`, `roleAssignments`, and `initialState`. The calling service must verify who is acting before it sends them.
+
+### Voting Settings
+
+Set `votingDefaults` on the definition to change these for every stage, or `voting` on a stage to change them there. A stage's own setting wins.
+
+| Setting | Default | Alternative |
+| --- | --- | --- |
+| `rejection` | `FINAL`: one rejection rejects the request | `COUNTED`: a rejection is one vote. The request is rejected once the stage can no longer get the approvals it needs. |
+| `submitterInAll` | `EXCLUDED`: `"ALL"` leaves out the submitter | `INCLUDED`: the submitter must approve too, but can't be the only approver |
+| `onEscalation` | `DROP_VOTES`: a late stage loses its votes when it escalates | `KEEP_VOTES`: its votes still count if the request returns to that stage. They never count towards the stage it escalated to. |
+
+```json
+{
+  "votingDefaults": { "rejection": "COUNTED" },
+  "stages": [
+    { "stageId": "panel", "requiredApprovals": 2, "voting": { "onEscalation": "KEEP_VOTES" } }
+  ]
+}
+```
+
+This example leaves out the other required fields.
+
+- A stage with `allowSelfApproval` uses `INCLUDED` unless you set `submitterInAll`, and there the submitter can be the only approver.
+- With `COUNTED`, each person votes once and can't change their vote. Rejections that don't settle the stage are saved in `state.history` with their reasons.
 
 ## Request Data and Rules
 
