@@ -89,6 +89,7 @@ stateDiagram-v2
     "currentStageId": "stage-dept-head",
     "stageEnteredAt": "2026-06-01T11:00:00.000Z",
     "assignedApproverIds": ["head-1"],
+    "stageApprovals": [],
     "activeDelegations": [],
     "processedEventKeys": ["approve-mgr-1"],
     "lastEventAt": "2026-06-01T11:00:00.000Z",
@@ -177,8 +178,11 @@ stateDiagram-v2
 ## Approval Rules
 
 - **Approvers:** A stage's `approverIds` decide who can act. If it has none, members of its `approverRole` can act, as listed in the request's `roleAssignments` (for example `{ "HR": ["hr-1", "hr-2"] }`). If neither names anyone, every approval is rejected.
+- **Several approvers:** A stage needs one approval unless it sets `requiredApprovals` to a number or `"ALL"`. Each approval must come from a different person acting for a different approver, so an approver and their delegate count once. One rejection still rejects the request.
+- **`"ALL"`:** This means everyone who can approve the stage except the submitter, and follows `roleAssignments` as people join or leave. If the last missing approver leaves, someone who already approved can approve again, with a new `idempotencyKey`, to finish the stage.
+- **Not enough approvers:** Submission is refused if a stage's `approverIds` can't reach the number it needs. Role membership can change, so a role that is too small isn't refused. The stage waits.
 - **Cancelling:** Only the submitter, or a member of one of the definition's `cancellerRoles`, can cancel a submitted request. A draft has no recorded submitter, so the caller must control who can cancel it.
-- **Escalation:** An approval after an escalation counts for the stage that approved and the stage that timed out. Any stage that was jumped over is still asked. Progress is read from `state.history`, so save it in full.
+- **Escalation:** An approval after an escalation counts for the stage that approved and the stage that timed out. Any stage that was jumped over is still asked. Partial approvals on the late stage are dropped. Progress is read from `state.history`, so save it in full.
 - **Event order:** An event earlier than `state.lastEventAt` is rejected as `OUT_OF_ORDER_EVENT`, and an older `TICK_SLA` is skipped. The engine has no clock, so set timestamps on your server and never accept them from the user.
 - **Notifications:** `outboxEffects` holds only what the current call produced. Save the state and queue its effects together. Replaying all events without `initialState` produces every effect again.
 

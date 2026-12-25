@@ -1,4 +1,5 @@
 import { computeSnapshotId } from './canonical.js';
+import { countDistinctApprovals, findRepresentedApprovers } from './quorum.js';
 import { findDataError, findRuleError, stageApplies } from './rules.js';
 import { parseTimestampMs, resolveRoleMembers } from './shared.js';
 import {
@@ -12,6 +13,7 @@ import {
   type RejectedEvent,
   type RejectionCode,
   type RoleAssignments,
+  type StageApproval,
   type StageDefinition,
   type TerminalStatus,
   type TransitionEntry,
@@ -41,6 +43,7 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
       currentStageId: null,
       stageEnteredAt: null,
       assignedApproverIds: [],
+      stageApprovals: [],
       activeDelegations: [],
       processedEventKeys: [],
       history: [],
@@ -58,6 +61,10 @@ function cloneInitialState(initialState?: WorkflowState): WorkflowState {
     currentStageId: initialState.currentStageId,
     stageEnteredAt: initialState.stageEnteredAt,
     assignedApproverIds: [...initialState.assignedApproverIds],
+    stageApprovals: (initialState.stageApprovals ?? []).map((a) => ({
+      ...a,
+      onBehalfOf: [...a.onBehalfOf]
+    })),
     activeDelegations: initialState.activeDelegations.map((d) => ({ ...d })),
     processedEventKeys: [...initialState.processedEventKeys],
     history: initialState.history.map((h) => ({ ...h })),
@@ -95,6 +102,17 @@ function resolveBaseApprovers(
     : resolveRoleMembers(stage.approverRole, roleAssignments);
 }
 
+/** The stage's own approvers who can count towards it, which leaves out a barred submitter. */
+function resolveEligibleApprovers(
+  stage: StageDefinition,
+  roleAssignments: RoleAssignments,
+  submitterId: string | null
+): string[] {
+  return [...new Set(resolveBaseApprovers(stage, roleAssignments))].filter(
+    (id) => stage.allowSelfApproval || id !== submitterId
+  );
+}
+
 /**
  * Derives the stages already satisfied, given that `approvedStageId` is being approved now.
  * An approval made after an escalation satisfies both the stage that approved and the stage
@@ -117,7 +135,12 @@ function resolveCompletedStages(
   for (const entry of history) {
     if (entry.escalated) {
       escalationOrigin ??= entry.fromStageId;
-    } else if (entry.eventType === 'APPROVE' && entry.fromStageId !== null) {
+    } else if (
+      entry.eventType === 'APPROVE' &&
+      entry.fromStageId !== null &&
+      // An approval that stays on its stage is one of several that the stage needs.
+      entry.toStageId !== entry.fromStageId
+    ) {
       complete(entry.fromStageId);
     }
   }
@@ -439,6 +462,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
     state.currentStageId = escalationStage.stageId;
     state.stageEnteredAt = event.asOfTimestamp;
     state.assignedApproverIds = approverIds;
+    state.stageApprovals = [];
 
     state.history.push({
       fromStatus,
@@ -595,6 +619,21 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
+        const unreachable = definition.stages.find((s) => {
+          if (typeof s.requiredApprovals !== 'number' || s.requiredApprovals <= 1) return false;
+          // Role membership can change later, but a fixed list that is too short never works.
+          if (!s.approverIds || s.approverIds.length === 0) return false;
+          return resolveEligibleApprovers(s, roleAssignments, event.actorId).length < s.requiredApprovals;
+        });
+        if (unreachable) {
+          recordRejection(
+            event,
+            'INVALID_WORKFLOW_DEFINITION',
+            `Stage '${unreachable.stageId}' needs ${unreachable.requiredApprovals} approvals but lists too few approvers besides the submitter.`
+          );
+          break;
+        }
+
         const submitMs = parseTimestampMs(event.timestamp);
         if (submitMs === null) {
           recordRejection(event, 'INVALID_TIMESTAMP', 'Invalid SUBMIT timestamp.');
@@ -713,6 +752,93 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           break;
         }
 
+        if (currentStage.requiredApprovals !== undefined && currentStage.requiredApprovals !== 1) {
+          const eligible = resolveEligibleApprovers(
+            currentStage,
+            roleAssignments,
+            state.submitterId
+          );
+          const approval: StageApproval = {
+            actorId: event.actorId,
+            onBehalfOf: findRepresentedApprovers(
+              event.actorId,
+              eligible,
+              delegations,
+              state.activeDelegations.filter((d) => d.stageId === currentStage.stageId),
+              approveMs
+            ),
+            timestamp: event.timestamp
+          };
+          if (approval.onBehalfOf.length === 0) {
+            recordRejection(
+              event,
+              'UNAUTHORIZED_APPROVER',
+              `'${event.actorId}' does not act for anyone who can approve stage '${currentStage.stageId}'.`
+            );
+            break;
+          }
+
+          const earlier = state.stageApprovals ?? [];
+          const isRepeat =
+            earlier.some((a) => a.actorId === event.actorId) ||
+            countDistinctApprovals([...earlier, approval]) === countDistinctApprovals(earlier);
+          const approvals = isRepeat ? earlier : [...earlier, approval];
+
+          const needsAll = currentStage.requiredApprovals === 'ALL';
+          const required = needsAll ? eligible.length : Number(currentStage.requiredApprovals);
+          // ALL follows current membership, so approvals for people who have left don't count.
+          const counted = countDistinctApprovals(
+            needsAll
+              ? approvals.map((a) => ({
+                  ...a,
+                  onBehalfOf: a.onBehalfOf.filter((id) => eligible.includes(id))
+                }))
+              : approvals
+          );
+
+          // A repeat is still useful once enough others have left for the stage to be complete.
+          if (isRepeat && counted < required) {
+            recordRejection(
+              event,
+              'ALREADY_APPROVED',
+              `'${event.actorId}' cannot add another approval to stage '${currentStage.stageId}': they, or everyone they act for, have already been counted.`
+            );
+            break;
+          }
+
+          if (counted < required) {
+            state.processedEventKeys.push(event.idempotencyKey);
+            state.stageApprovals = approvals;
+            state.assignedApproverIds = state.assignedApproverIds.filter(
+              (id) => id !== event.actorId
+            );
+            state.history.push({
+              fromStatus,
+              toStatus: 'PENDING',
+              fromStageId,
+              toStageId: fromStageId,
+              eventType: 'APPROVE',
+              actorId: event.actorId,
+              timestamp: event.timestamp,
+              ...(event.comment !== undefined ? { reason: event.comment } : {}),
+              escalated: false
+            });
+            auditTrail.push({
+              sequence: ++sequence,
+              eventType: 'APPROVE',
+              timestamp: event.timestamp,
+              actorId: event.actorId,
+              outcome: 'APPLIED',
+              fromStatus,
+              toStatus: state.status,
+              fromStageId,
+              toStageId: fromStageId,
+              details: `Stage '${currentStage.stageId}' approved by '${event.actorId}' (${counted} of ${required}).`
+            });
+            break;
+          }
+        }
+
         state.processedEventKeys.push(event.idempotencyKey);
 
         const completedStages = resolveCompletedStages(state.history, currentStage.stageId);
@@ -731,6 +857,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           state.currentStageId = nextStage.stageId;
           state.stageEnteredAt = event.timestamp;
           state.assignedApproverIds = approverIds;
+          state.stageApprovals = [];
 
           state.history.push({
             fromStatus,
@@ -765,6 +892,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
           state.currentStageId = null;
           state.stageEnteredAt = null;
           state.assignedApproverIds = [];
+          state.stageApprovals = [];
 
           state.history.push({
             fromStatus,
@@ -857,6 +985,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         state.currentStageId = null;
         state.stageEnteredAt = null;
         state.assignedApproverIds = [];
+        state.stageApprovals = [];
 
         state.history.push({
           fromStatus,
@@ -1040,6 +1169,7 @@ export function evaluateWorkflow(input: EvaluateWorkflowInput): EvaluateWorkflow
         state.currentStageId = null;
         state.stageEnteredAt = null;
         state.assignedApproverIds = [];
+        state.stageApprovals = [];
 
         state.history.push({
           fromStatus,

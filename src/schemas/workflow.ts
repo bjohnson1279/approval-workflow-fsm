@@ -48,7 +48,8 @@ export const StageDefinitionSchema = z
     escalationStageId: z.string().min(1).optional(),
     allowDelegation: z.boolean(),
     allowSelfApproval: z.boolean().optional(),
-    when: StageConditionSchema.optional()
+    when: StageConditionSchema.optional(),
+    requiredApprovals: z.union([z.number().int().min(1), z.literal('ALL')]).optional()
   })
   .strict();
 
@@ -214,6 +215,17 @@ export const WorkflowStateSchema = z
     currentStageId: z.string().nullable(),
     stageEnteredAt: z.string().nullable(),
     assignedApproverIds: z.array(z.string()),
+    stageApprovals: z
+      .array(
+        z
+          .object({
+            actorId: z.string(),
+            onBehalfOf: z.array(z.string()),
+            timestamp: z.string()
+          })
+          .strict()
+      )
+      .optional(),
     activeDelegations: z.array(ActiveStageDelegationSchema),
     processedEventKeys: z.array(z.string()),
     history: z.array(TransitionEntrySchema),
@@ -249,7 +261,8 @@ export const REJECTION_CODES = [
   'INVALID_WORKFLOW_DEFINITION',
   'INVALID_TIMESTAMP',
   'INVALID_REQUEST_DATA',
-  'NO_APPLICABLE_STAGE'
+  'NO_APPLICABLE_STAGE',
+  'ALREADY_APPROVED'
 ] as const;
 
 export const RejectedEventSchema = z

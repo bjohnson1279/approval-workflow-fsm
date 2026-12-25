@@ -26,6 +26,7 @@ export {
   type RequestValue,
   type RoleAssignments,
   type RuleComparison,
+  type StageApproval,
   type StageCondition,
   type StageDefinition,
   type SubmitEvent,

@@ -44,6 +44,11 @@ export interface StageDefinition {
   allowSelfApproval?: boolean;
   /** The stage is needed only when this matches the request data. Without it, always. */
   when?: StageCondition;
+  /**
+   * How many different people must approve. Defaults to 1. ALL means every approver except
+   * the submitter. One rejection still rejects the request.
+   */
+  requiredApprovals?: number | 'ALL';
 }
 
 export interface WorkflowDefinition {
@@ -129,6 +134,13 @@ export interface ActiveStageDelegation {
   expiresAt: string;
 }
 
+export interface StageApproval {
+  actorId: string;
+  /** The stage approvers this person could speak for when they approved. */
+  onBehalfOf: string[];
+  timestamp: string;
+}
+
 export interface TransitionEntry {
   fromStatus: WorkflowStatus;
   toStatus: WorkflowStatus;
@@ -192,6 +204,8 @@ export interface WorkflowState {
   currentStageId: string | null;
   stageEnteredAt: string | null;
   assignedApproverIds: string[];
+  /** Approvals gathered so far on the current stage, when it needs more than one. */
+  stageApprovals?: StageApproval[] | undefined;
   activeDelegations: ActiveStageDelegation[];
   processedEventKeys: string[];
   history: TransitionEntry[];
@@ -215,7 +229,8 @@ export type RejectionCode =
   | 'INVALID_WORKFLOW_DEFINITION'
   | 'INVALID_TIMESTAMP'
   | 'INVALID_REQUEST_DATA'
-  | 'NO_APPLICABLE_STAGE';
+  | 'NO_APPLICABLE_STAGE'
+  | 'ALREADY_APPROVED';
 
 export interface RejectedEvent {
   event: WorkflowEvent;
