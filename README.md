@@ -1,6 +1,6 @@
 # approval-workflow-fsm
 
-Pure, zero-I/O deterministic TypeScript finite state machine for multi-step HR approval workflows (time-off requests, compensation changes, onboarding checklists), packaged with a single-core, four-target architecture.
+Pure, zero-I/O deterministic TypeScript finite state machine for multi-step HR approval workflows (time-off requests, compensation changes) and onboarding checklists, packaged with a single-core, four-target architecture.
 
 ## Zero-I/O Domain Boundary
 
@@ -181,6 +181,78 @@ stateDiagram-v2
 - **Notifications:** `outboxEffects` holds only what the current call produced. Save the state and queue its effects together. Replaying all events without `initialState` produces every effect again.
 
 The engine trusts `actorId`, `roleAssignments`, and `initialState`. The calling service must verify who is acting before it sends them.
+
+## Onboarding Checklists
+
+`evaluateChecklist` and `POST /v1/checklists/evaluate` run a list of tasks for one new hire. Tasks run in parallel unless `dependsOn` orders them. As with workflows, save the returned `state` and send it back as `initialState` with the next events.
+
+```json
+{
+  "definition": {
+    "checklistId": "eng-onboarding",
+    "name": "Engineer onboarding",
+    "managerRoles": ["HR"],
+    "tasks": [
+      {
+        "taskId": "laptop",
+        "name": "Order a laptop",
+        "owner": { "type": "ROLE", "role": "IT" },
+        "dueOffsetDays": -5,
+        "approval": {
+          "workflowId": "wf-spend",
+          "name": "Spend approval",
+          "stages": [
+            { "stageId": "finance", "approverRole": "FINANCE", "slaHours": 24, "allowDelegation": false }
+          ]
+        }
+      },
+      {
+        "taskId": "handbook",
+        "name": "Sign the handbook",
+        "owner": { "type": "NEW_HIRE" },
+        "dueOffsetDays": 0,
+        "requiredDocuments": [{ "documentType": "handbook", "signatures": ["NEW_HIRE"] }]
+      },
+      {
+        "taskId": "setup",
+        "name": "Set up the laptop",
+        "owner": { "type": "NEW_HIRE" },
+        "dependsOn": ["laptop"]
+      }
+    ]
+  },
+  "roleAssignments": { "HR": ["hr-1"], "IT": ["it-1"], "FINANCE": ["fin-1"] },
+  "events": [
+    {
+      "type": "START",
+      "actorId": "mgr-1",
+      "newHireId": "new-1",
+      "startDate": "2026-06-15",
+      "timestamp": "2026-06-01T09:00:00.000Z"
+    }
+  ]
+}
+```
+
+| Event | Who can send it | What it does |
+| --- | --- | --- |
+| `START` | Anyone the caller allows | Records the new hire and start date, and opens every task without dependencies |
+| `COMPLETE_TASK` | The task's owner | Finishes the task, or submits its `approval` workflow if it has one |
+| `SKIP_TASK` | A manager, or the owner if `required` is `false` | Settles the task without doing it. Tasks that depend on it can proceed. |
+| `BLOCK_TASK`, `UNBLOCK_TASK` | The owner or a manager | Pauses or resumes a task, with a reason |
+| `TASK_APPROVAL` | The approver | Passes an `APPROVE`, `REJECT` or `DELEGATE` event to the task's approval |
+| `CHANGE_START_DATE` | Whoever started it, or a manager | Moves the due dates of unfinished tasks |
+| `CANCEL` | Whoever started it, or a manager | Stops the checklist and any running approvals |
+| `TICK` | Your scheduler | Reports overdue tasks and escalates late approvals |
+
+A manager is a member of one of the definition's `managerRoles`.
+
+- **Completion:** The checklist is `COMPLETED` once every required task is done or skipped. Optional tasks can still be finished afterwards.
+- **Due dates:** `dueOffsetDays` counts calendar days, including weekends. A task is overdue the day after its due date, judged by the date written in the tick's own UTC offset, so send ticks in the office's local time.
+- **Approvals:** A rejected task reopens for its owner. Every attempt stays in the task's `approvals`. The [approval rules](#approval-rules) above still apply, including no self-approval.
+- **Documents:** Send a `reference` to the stored file, not its contents. The engine checks who is listed in `signedBy`. It doesn't verify the signature itself.
+- **Changing tasks:** A checklist that has started must keep the same set of task ids. Otherwise every event is rejected.
+- **Roles:** Send `roleAssignments` on every call. If a role has no members when its task opens, nobody is notified.
 
 ## Four Deployment Targets
 

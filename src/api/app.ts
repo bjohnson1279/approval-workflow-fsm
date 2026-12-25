@@ -7,8 +7,10 @@ import {
   validatorCompiler,
   type ZodTypeProvider
 } from 'fastify-type-provider-zod';
-import { evaluateWorkflow } from '../domain/index.js';
+import { evaluateChecklist, evaluateWorkflow } from '../domain/index.js';
 import {
+  EvaluateChecklistRequestSchema,
+  EvaluateChecklistResponseSchema,
   EvaluateWorkflowRequestSchema,
   EvaluateWorkflowResponseSchema,
   HealthResponseSchema,
@@ -48,7 +50,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         },
         tags: [
           { name: 'System', description: 'Service health and diagnostics' },
-          { name: 'Workflows', description: 'Deterministic HR approval workflow evaluation' }
+          { name: 'Workflows', description: 'Deterministic HR approval workflow evaluation' },
+          { name: 'Checklists', description: 'Deterministic onboarding checklist evaluation' }
         ]
       },
       transform: jsonSchemaTransform
@@ -136,6 +139,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
     async (request, reply) => {
       const result = evaluateWorkflow(request.body);
+      return reply.code(200).send({
+        state: result.state,
+        outboxEffects: result.state.outboxEffects,
+        rejectedEvents: result.rejectedEvents,
+        auditTrail: result.auditTrail
+      });
+    }
+  );
+
+  app.post(
+    '/v1/checklists/evaluate',
+    {
+      schema: {
+        tags: ['Checklists'],
+        summary: 'Evaluate an onboarding checklist deterministically',
+        body: EvaluateChecklistRequestSchema,
+        response: {
+          200: EvaluateChecklistResponseSchema,
+          400: ProblemDetailsSchema
+        }
+      }
+    },
+    async (request, reply) => {
+      const result = evaluateChecklist(request.body);
       return reply.code(200).send({
         state: result.state,
         outboxEffects: result.state.outboxEffects,
