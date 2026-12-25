@@ -58,6 +58,24 @@ function computeDueDate(
   return new Date(ms).toISOString().slice(0, 10);
 }
 
+/** The days on which a task's owners should be reminded of its due date. */
+function getReminderDates(
+  { calendar, reminderDaysBefore = [] }: ChecklistDefinition,
+  task: ChecklistTaskDefinition,
+  dueDate: string
+): string[] {
+  const shift = (days: number): string =>
+    calendar && task.dueDayType !== 'CALENDAR'
+      ? addWorkDays(calendar, dueDate, -days)
+      : new Date(Date.parse(`${dueDate}T00:00:00.000Z`) - days * MS_PER_DAY)
+          .toISOString()
+          .slice(0, 10);
+  // Zero is always the due date itself, even if a calendar change made that a day off.
+  return (task.reminderDaysBefore ?? reminderDaysBefore).map((days) =>
+    days === 0 ? dueDate : shift(days)
+  );
+}
+
 function findDefinitionError(definition: ChecklistDefinition): string | null {
   if (definition.tasks.length === 0) return 'Checklist must declare at least one task.';
 
@@ -199,6 +217,14 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
     return task && taskState ? { task, taskState } : null;
   };
 
+  /** The date a timestamp falls on, in the calendar's time zone or else its own offset. */
+  const getDate = (timestamp: string): string => {
+    const ms = parseTimestampMs(timestamp);
+    return definition.calendar && ms !== null
+      ? getLocalDate(definition.calendar, ms)
+      : timestamp.slice(0, 10);
+  };
+
   /** Opens tasks whose dependencies are finished, then checks whether the checklist is done. */
   const advance = (timestamp: string): void => {
     const settled = new Set(state.tasks.filter((t) => isSettled(t.status)).map((t) => t.taskId));
@@ -208,6 +234,7 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
       if (!task || taskState.status !== 'WAITING') continue;
       if (!(task.dependsOn ?? []).every((id) => settled.has(id))) continue;
       taskState.status = 'OPEN';
+      taskState.lastRemindedOn = getDate(timestamp);
       notifyOwners(task, (base) => ({
         ...base,
         type: 'NOTIFY_TASK_READY',
@@ -500,6 +527,7 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
       if (dueDate === null || dueDate === taskState.dueDate) continue;
       taskState.dueDate = dueDate;
       if (taskState.status === 'OPEN' || taskState.status === 'BLOCKED') {
+        taskState.lastRemindedOn = getDate(event.timestamp);
         notifyOwners(task, (base) => ({ ...base, type: 'NOTIFY_DUE_DATE_CHANGED', dueDate }));
       }
     }
@@ -552,11 +580,7 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
     if (state.status !== 'IN_PROGRESS' && state.status !== 'COMPLETED') {
       return { ok: true, noop: true, details: `Checklist is '${state.status}'; nothing to check.` };
     }
-    const asOfMs = parseTimestampMs(event.asOfTimestamp);
-    const today =
-      definition.calendar && asOfMs !== null
-        ? getLocalDate(definition.calendar, asOfMs)
-        : event.asOfTimestamp.slice(0, 10);
+    const today = getDate(event.asOfTimestamp);
     const changes: string[] = [];
 
     for (const taskState of state.tasks) {
@@ -575,6 +599,18 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
         changes.push(`'${task.taskId}' is overdue`);
       }
 
+      if (taskState.status === 'OPEN' && dueDate !== null && today <= dueDate) {
+        const last = taskState.lastRemindedOn ?? '';
+        const isDue = getReminderDates(definition, task, dueDate).some(
+          (date) => date > last && date <= today
+        );
+        if (isDue) {
+          taskState.lastRemindedOn = today;
+          notifyOwners(task, (base) => ({ ...base, type: 'REMIND_TASK_OWNER', dueDate }));
+          changes.push(`reminded the owners of '${task.taskId}'`);
+        }
+      }
+
       const current = taskState.approvals.at(-1);
       if (taskState.status === 'AWAITING_APPROVAL' && current) {
         const { approval } = runApproval(task, current, {
@@ -583,13 +619,15 @@ export function evaluateChecklist(input: EvaluateChecklistInput): EvaluateCheckl
         });
         if (approval.currentStageId !== current.currentStageId) {
           changes.push(`approval of '${task.taskId}' escalated`);
+        } else if (approval.lastReminderAt !== (current.lastReminderAt ?? null)) {
+          changes.push(`sent a reminder about the approval of '${task.taskId}'`);
         }
         taskState.approvals[taskState.approvals.length - 1] = approval;
       }
     }
     return changes.length > 0
       ? applied(`Checked due dates: ${changes.join('; ')}.`)
-      : { ok: true, noop: true, details: 'Nothing newly overdue.' };
+      : { ok: true, noop: true, details: 'Nothing newly due.' };
   };
 
   const applyEvent = (event: ChecklistEvent): Outcome => {

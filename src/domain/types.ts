@@ -64,6 +64,17 @@ export interface ChangeSettings {
   onResubmit?: 'RESTART' | 'RESUME';
 }
 
+/** Reminders are sent by SLA checks, at most one per check, and count time as the stage's SLA does. */
+export interface ReminderSettings {
+  /**
+   * Remind waiting approvers when this many hours are left. Values that aren't below the stage's
+   * `slaHours` are ignored. Off by default; an empty list turns it off for a stage.
+   */
+  hoursBeforeDeadline?: readonly number[];
+  /** Remind a submitter who was asked for changes each time this many hours pass. 0 is off. */
+  changesEveryHours?: number;
+}
+
 export type Weekday = 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' | 'SUN';
 
 export interface WorkCalendar {
@@ -99,6 +110,8 @@ export interface StageDefinition {
   voting?: VotingSettings;
   /** Overrides the definition's `changeDefaults` for requests this stage sends back. */
   changes?: ChangeSettings;
+  /** Overrides the definition's `reminderDefaults` for this stage. */
+  reminders?: ReminderSettings;
 }
 
 export interface WorkflowDefinition {
@@ -113,6 +126,8 @@ export interface WorkflowDefinition {
   votingDefaults?: VotingSettings;
   /** Settings for sending requests back, for every stage that doesn't set its own. */
   changeDefaults?: ChangeSettings;
+  /** Reminder settings for every stage that doesn't set its own. */
+  reminderDefaults?: ReminderSettings;
   terminalStates?: readonly TerminalStatus[];
   /** Roles that may cancel a submitted request, in addition to its submitter. */
   cancellerRoles?: readonly string[];
@@ -260,6 +275,26 @@ export interface NotifyChangesRequestedEffect {
   reason: string;
 }
 
+export interface RemindApproverEffect {
+  type: 'REMIND_APPROVER';
+  recipientId: string;
+  stageId: string;
+  workflowId: string;
+  /** Hours left before the deadline. Working hours if the stage's SLA counts those. */
+  hoursLeft: number;
+}
+
+export interface RemindSubmitterEffect {
+  type: 'REMIND_SUBMITTER';
+  recipientId: string;
+  /** The stage that asked for changes. */
+  stageId: string;
+  workflowId: string;
+  hoursWaiting: number;
+  /** What the approver asked for. */
+  reason?: string;
+}
+
 export interface NotifyDelegateEffect {
   type: 'NOTIFY_DELEGATE';
   recipientId: string;
@@ -284,7 +319,9 @@ export type OutboxEffect =
   | NotifySubmitterEffect
   | NotifyChangesRequestedEffect
   | NotifyDelegateEffect
-  | NotifyEscalationEffect;
+  | NotifyEscalationEffect
+  | RemindApproverEffect
+  | RemindSubmitterEffect;
 
 export interface WorkflowState {
   snapshotId: string;
@@ -304,6 +341,8 @@ export interface WorkflowState {
   history: TransitionEntry[];
   /** Latest accepted event or SLA check time. Absent on state saved by older versions. */
   lastEventAt?: string | null | undefined;
+  /** When the latest reminder was sent, so that none is repeated. */
+  lastReminderAt?: string | null | undefined;
   /** Effects produced by this evaluation only; effects in a supplied initialState are not repeated. */
   outboxEffects: OutboxEffect[];
 }
