@@ -495,7 +495,7 @@ PORT=3000 ENABLE_DOCS=true npm start
 # OpenAPI 3.1 JSON: http://localhost:3000/docs/json
 ```
 
-### 3. Docker (Multi-Stage Node 22 Alpine)
+### 3. Docker (Multi-Stage Node 24 Alpine)
 ```bash
 docker build -t approval-workflow-fsm:latest .
 docker run --rm -p 3000:3000 -e PORT=3000 approval-workflow-fsm:latest
