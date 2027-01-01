@@ -25,8 +25,7 @@ function extractImportSpecifiers(source: string): string[] {
   const requireRe = /require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
   for (const regex of [staticImportRe, dynamicImportRe, requireRe]) {
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(source)) !== null) {
+    for (const match of source.matchAll(regex)) {
       if (match[1]) {
         specifiers.push(match[1]);
       }
